@@ -1,0 +1,8 @@
+/target
+**/*.exe
+**/*.o
+**/*.pdb
+**/*.ilk
+tools/parity/expected.txt
+tools/parity/.tmp/
+tools/parity/*.txt

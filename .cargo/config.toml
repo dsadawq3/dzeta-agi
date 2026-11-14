@@ -1,0 +1,11 @@
+# AVX2 baseline for the reference machine (x86-64-v3 = SSE4.2/AVX/AVX2/FMA/BMI).
+# Kernels in `simd.rs` additionally runtime-dispatch, so the crate still works on
+# older CPUs if this section is removed. Comment it out to build portable binaries.
+[target.'cfg(all(target_arch = "x86_64", target_os = "windows", target_env = "msvc"))']
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "linux"))']
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+[net]
+git-fetch-with-cli = true

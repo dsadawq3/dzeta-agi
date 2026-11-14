@@ -1,0 +1,35 @@
+{
+  "wave": 1,
+  "goal": "Port the four independent Field slices: spectral signature, prompt/attractor geometry, model persistence, and introspection queries.",
+  "mergeOrder": ["sig", "geom", "persist", "query"],
+  "agents": [
+    {
+      "id": "sig",
+      "role": "spectral transform",
+      "task": "Port token_field.h:2415-2601 into crates/dzeta-core/src/field/signature.rs",
+      "write": ["crates/dzeta-core/src/field/signature.rs"],
+      "read": ["PORTING.md", "crates/dzeta-core/src/field/mod.rs", "crates/dzeta-core/src/field/similarity.rs"]
+    },
+    {
+      "id": "geom",
+      "role": "attractor and prompt geometry",
+      "task": "Port token_field.h:2588-2980 into crates/dzeta-core/src/field/geometry.rs",
+      "write": ["crates/dzeta-core/src/field/geometry.rs"],
+      "read": ["PORTING.md", "crates/dzeta-core/src/field/mod.rs", "crates/dzeta-core/src/field/similarity.rs"]
+    },
+    {
+      "id": "persist",
+      "role": "model file format v2/v3",
+      "task": "Port token_field.h:1623-2236 into crates/dzeta-core/src/field/persist.rs",
+      "write": ["crates/dzeta-core/src/field/persist.rs"],
+      "read": ["PORTING.md", "crates/dzeta-core/src/field/mod.rs", "crates/dzeta-core/src/field/oscillator.rs"]
+    },
+    {
+      "id": "query",
+      "role": "introspection",
+      "task": "Port token_field.h:1491-1566 and 2384-2413 into crates/dzeta-core/src/field/query.rs",
+      "write": ["crates/dzeta-core/src/field/query.rs"],
+      "read": ["PORTING.md", "crates/dzeta-core/src/field/mod.rs", "crates/dzeta-core/src/field/oscillator.rs"]
+    }
+  ]
+}
