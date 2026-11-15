@@ -1,0 +1,13 @@
+[package]
+name = "dzeta-gpu"
+description = "wgpu compute scorer: all seven DZETA candidate scalars in one pass over the candidate vectors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Pinned to the version the feasibility probe measured on the RX 580.
+wgpu = "30"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }

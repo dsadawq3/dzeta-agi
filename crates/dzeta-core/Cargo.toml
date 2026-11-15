@@ -8,8 +8,11 @@ repository.workspace = true
 
 [dependencies]
 rayon.workspace = true
+dzeta-gpu = { path = "../dzeta-gpu", optional = true }
 
 [features]
 default = []
+# GPU dots + GPCC scan through wgpu (Vulkan on Windows). Adds the wgpu stack.
+gpu = ["dep:dzeta-gpu"]
 # Forces the scalar kernels even on AVX2 hardware (used by parity tests).
 scalar-simd = []

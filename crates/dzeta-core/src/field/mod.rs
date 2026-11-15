@@ -13,6 +13,7 @@
 //! * [`query`] — summaries and nearest-token links
 
 pub mod generate;
+pub mod gpu;
 pub mod geometry;
 pub mod learn;
 pub mod oscillator;
@@ -81,6 +82,13 @@ pub struct Field {
     pub(crate) oscs: Vec<TokenOscillator>,
     pub(crate) token_index: HashMap<String, usize>,
 
+    /// Bumped whenever learned vectors change; the GPU upload cache keys on it.
+    pub(crate) revision: u64,
+    /// `DZETA_GPU=1` or `set_gpu(true)` asks for the card.
+    pub(crate) gpu_requested: bool,
+    #[cfg(feature = "gpu")]
+    pub(crate) gpu: Option<gpu::GpuState>,
+
     /// Width of `long double` payloads on disk: 16 for GCC/MinGW builds
     /// (x87 80-bit extended + padding), 8 for MSVC builds. Detected on load,
     /// used on save; default 16 to stay byte-compatible with the reference
@@ -127,6 +135,10 @@ impl Field {
             loss_ema: 0.0,
             oscs: Vec::new(),
             token_index: HashMap::new(),
+            revision: 1,
+            gpu_requested: std::env::var_os("DZETA_GPU").is_some(),
+            #[cfg(feature = "gpu")]
+            gpu: None,
             model_real_width: 16,
         };
         field.initialize_spectral_basis();
@@ -208,6 +220,7 @@ impl Field {
     }
 
     pub fn clear(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
         self.oscs.clear();
         self.token_index.clear();
         self.total_observations = 0;

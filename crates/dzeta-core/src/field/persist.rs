@@ -764,6 +764,8 @@ impl super::Field {
 
     /// Loads a v2 or v3 model, auto-detecting version and real width.
     pub fn load_model(&mut self, path: &str) -> crate::Result<()> {
+        // Loaded tensors replace everything: invalidate the GPU cache.
+        self.revision = self.revision.wrapping_add(1);
         let mut file = File::open(path)
             .map_err(|error| DzetaError::io(format!("cannot open model for read: {path}"), error))?;
         let mut bytes = Vec::new();

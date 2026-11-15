@@ -12,3 +12,8 @@ path = "src/main.rs"
 
 [dependencies]
 dzeta-core.workspace = true
+
+[features]
+default = []
+# Builds the CLI against a GPU-enabled core (Vulkan via wgpu).
+gpu = ["dzeta-core/gpu"]

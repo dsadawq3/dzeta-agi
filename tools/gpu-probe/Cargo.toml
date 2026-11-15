@@ -1,0 +1,19 @@
+[package]
+name = "gpu-probe"
+version = "0.1.0"
+edition = "2021"
+
+# Deliberately its own workspace root: the probe is a measurement tool, it must not
+# pull wgpu/naga into the main dzeta-agi-rs workspace dependency graph.
+[workspace]
+
+[dependencies]
+wgpu = "30"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

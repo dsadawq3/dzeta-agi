@@ -111,8 +111,9 @@ impl super::Field {
         simd::normalized_cosine(left, right)
     }
 
-    /// `cosine` with caller-supplied norms (avoids the O(dim) norm pass when
-    /// the same candidate is scored repeatedly).
+    /// `cosine` with caller-supplied norms. Kept for parity with the reference
+    /// API; the scorer now derives cosines from the raw dots.
+    #[allow(dead_code)]
     pub(crate) fn cosine_cached(
         left: &[f64],
         right: &[f64],
@@ -133,7 +134,9 @@ impl super::Field {
         (dot / (left_norm * right_norm).sqrt()).clamp(-1.0, 1.0)
     }
 
-    /// `complex_similarity` with cached norms; short-circuits zero vectors.
+    /// `complex_similarity` with cached norms. Same role as `cosine_cached`:
+    /// reference parity, the scorer now normalises raw dots itself.
+    #[allow(dead_code)]
     pub(crate) fn complex_similarity_cached(
         left: &[Cx],
         right: &[Cx],

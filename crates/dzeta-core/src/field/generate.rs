@@ -31,7 +31,7 @@ use crate::tokens::{
 use super::{ContextPrototype, TokenOscillator};
 
 /// Marker for "score the oscillator, not one of its prototypes".
-const NO_PROTOTYPE: usize = usize::MAX;
+pub(crate) const NO_PROTOTYPE: usize = usize::MAX;
 /// `long_pen[33]` in the reference.
 const LONG_PEN_LEN: usize = 33;
 /// Bounded generation memory (`recently_generated`) and lexical tail.
@@ -48,9 +48,9 @@ struct Candidate {
 
 /// Everything about a candidate that does not move during the loop.
 #[derive(Clone, Copy, Debug, Default)]
-struct CandidateStatic {
-    oscillator: usize,
-    prototype: usize,
+pub(crate) struct CandidateStatic {
+    pub(crate) oscillator: usize,
+    pub(crate) prototype: usize,
     padic_norm: f64,
     negative_key_norm: f64,
     negative_padic_norm: f64,
@@ -111,6 +111,19 @@ struct StaticContext<'a> {
 }
 
 /// Read-only inputs of one per-step scoring pass.
+/// Per-candidate scalars that the scorer needs. They are the only part of the
+/// scoring loop that touches the candidate vectors, so an accelerator can fill
+/// them instead of the CPU (see `candidate_dots`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CandidateDots {
+    pub dm_abs: f64,
+    pub padic_dot: f64,
+    pub raw_fit: f64,
+    pub bridge_fit: f64,
+    pub neg_dot: f64,
+    pub neg_padic_dot: f64,
+}
+
 struct ScoreContext<'a> {
     oscs: &'a [TokenOscillator],
     statics: &'a [CandidateStatic],
@@ -133,6 +146,8 @@ struct ScoreContext<'a> {
     run3: usize,
     /// `!prompt_anchor_field.empty()` of the reference.
     anchor_present: bool,
+    /// Precomputed dots (GPU path); `None` means compute them on the CPU.
+    dots: Option<&'a [CandidateDots]>,
 }
 
 // ---- candidate accessors (the reference's lambdas) ----------------------
@@ -142,6 +157,20 @@ fn prototype_of(oscs: &[TokenOscillator], candidate: Candidate) -> Option<&Conte
     let oscillator = &oscs[candidate.oscillator];
     if candidate.prototype != NO_PROTOTYPE && candidate.prototype < oscillator.prototypes.len() {
         Some(&oscillator.prototypes[candidate.prototype])
+    } else {
+        None
+    }
+}
+
+/// Prototype record for `(oscillator, prototype)`, or `None` when the
+/// candidate carries `NO_PROTOTYPE`.
+#[inline]
+pub(crate) fn prototype_vectors<'a>(
+    oscillator: &'a TokenOscillator,
+    prototype: usize,
+) -> Option<&'a ContextPrototype> {
+    if prototype != NO_PROTOTYPE && prototype < oscillator.prototypes.len() {
+        Some(&oscillator.prototypes[prototype])
     } else {
         None
     }
@@ -472,6 +501,81 @@ fn fill_static(ctx: &StaticContext<'_>, mut entry: CandidateStatic) -> Candidate
 // ---- per-step scoring --------------------------------------------------
 
 /// One candidate's score for this step, or `-1.0` when it is hard-banned.
+/// Candidate-side dot products, on the CPU or already produced by the GPU.
+fn candidate_dots(ctx: &ScoreContext<'_>, k: usize) -> CandidateDots {
+    if let Some(dots) = ctx.dots {
+        return dots[k];
+    }
+    let cs = &ctx.statics[k];
+    let candidate = Candidate {
+        score: 0.0,
+        oscillator: cs.oscillator,
+        prototype: cs.prototype,
+    };
+    let key = candidate_key(ctx.oscs, candidate);
+    let span = ctx.dim.min(key.len()).min(ctx.routed_fp.len());
+    let dm_abs = crate::simd::conj_dot(&key[..span], &ctx.routed_fp[..span]).abs();
+    let padic = candidate_padic(ctx.oscs, candidate);
+    let padic_span = ctx.dim.min(padic.len()).min(ctx.routed_padic.len());
+    let padic_dot = crate::simd::dot_real(&ctx.routed_padic[..padic_span], &padic[..padic_span]);
+    let raw_fit = if ctx.has_interference {
+        let counter_span = ctx
+            .dim
+            .min(key.len())
+            .min(ctx.counter_routed_fp.len());
+        crate::simd::conj_dot(&ctx.counter_routed_fp[..counter_span], &key[..counter_span])
+            .abs()
+            .clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let bridge_fit = super::Field::projected_bridge_similarity(
+        ctx.routed_fp,
+        candidate_transition(ctx.oscs, candidate),
+        candidate_query(ctx.oscs, candidate),
+    );
+    let negative = candidate_negative_key(ctx.oscs, candidate);
+    let negative_span = ctx.dim.min(negative.len()).min(ctx.routed_fp.len());
+    let neg_dot = crate::simd::conj_dot(&ctx.routed_fp[..negative_span], &negative[..negative_span])
+        .abs();
+    let negative_padic = candidate_negative_padic(ctx.oscs, candidate);
+    let negative_padic_span = ctx
+        .dim
+        .min(negative_padic.len())
+        .min(ctx.routed_padic.len());
+    let neg_padic_dot = crate::simd::dot_real(
+        &ctx.routed_padic[..negative_padic_span],
+        &negative_padic[..negative_padic_span],
+    );
+    CandidateDots {
+        dm_abs,
+        padic_dot,
+        raw_fit,
+        bridge_fit,
+        neg_dot,
+        neg_padic_dot,
+    }
+}
+
+/// Cosine from a raw dot product, matching the reference `cosine_cached`:
+/// clamped to [-1, 1] with the 1e-30 norm floor.
+#[inline]
+fn cosine_from_dot(dot: f64, left_norm: f64, right_norm: f64) -> f64 {
+    if left_norm <= 1.0e-30 || right_norm <= 1.0e-30 {
+        return 0.0;
+    }
+    (dot / (left_norm * right_norm).sqrt()).clamp(-1.0, 1.0)
+}
+
+/// Similarity from a raw complex dot magnitude (`complex_similarity_cached`).
+#[inline]
+fn similarity_from_dot_abs(dot_abs: f64, left_norm: f64, right_norm: f64) -> f64 {
+    if left_norm <= 1.0e-30 || right_norm <= 1.0e-30 {
+        return 0.0;
+    }
+    (dot_abs / (left_norm * right_norm).sqrt()).clamp(0.0, 1.0)
+}
+
 fn score_candidate(ctx: &ScoreContext<'_>, k: usize) -> f64 {
     let statics = ctx.statics;
     let cs = &statics[k];
@@ -558,24 +662,12 @@ fn score_candidate(ctx: &ScoreContext<'_>, k: usize) -> f64 {
         oscillator: cs.oscillator,
         prototype: cs.prototype,
     };
-    let key = candidate_key(oscs, candidate);
-    let span = ctx.dim.min(key.len()).min(ctx.routed_fp.len());
-    let dm = crate::simd::conj_dot(&key[..span], &ctx.routed_fp[..span]);
-    let abs_dm = dm.abs();
-    let padic_match = 0.5
-        + 0.5
-            * super::Field::cosine_cached(
-                ctx.routed_padic,
-                candidate_padic(oscs, candidate),
-                ctx.routed_padic_norm,
-                cs.padic_norm,
-            );
+    let dots = candidate_dots(ctx, k);
+    let abs_dm = dots.dm_abs;
+    let padic_match =
+        0.5 + 0.5 * cosine_from_dot(dots.padic_dot, ctx.routed_padic_norm, cs.padic_norm);
     let lexical_match = super::Field::tail_overlap(ctx.active_tail, candidate_tail(oscs, candidate));
-    let raw_state_fit = if ctx.has_interference {
-        super::Field::normalized_complex_similarity(ctx.counter_routed_fp, key)
-    } else {
-        0.0
-    };
+    let raw_state_fit = dots.raw_fit;
     let transported_fit = if ctx.has_interference {
         abs_dm.clamp(0.0, 1.0)
     } else {
@@ -606,22 +698,16 @@ fn score_candidate(ctx: &ScoreContext<'_>, k: usize) -> f64 {
     } else {
         0.40 + 0.90 * lexical_match
     };
-    let bridge_fit = super::Field::projected_bridge_similarity(
-        ctx.routed_fp,
-        candidate_transition(oscs, candidate),
-        candidate_query(oscs, candidate),
-    );
-    let negative_spectral = super::Field::complex_similarity_cached(
-        ctx.routed_fp,
-        candidate_negative_key(oscs, candidate),
+    let bridge_fit = dots.bridge_fit;
+    let negative_spectral = similarity_from_dot_abs(
+        dots.neg_dot,
         ctx.routed_fp_norm,
         cs.negative_key_norm,
     );
     let negative_padic = 0.5
         + 0.5
-            * super::Field::cosine_cached(
-                ctx.routed_padic,
-                candidate_negative_padic(oscs, candidate),
+            * cosine_from_dot(
+                dots.neg_padic_dot,
                 ctx.routed_padic_norm,
                 cs.negative_padic_norm,
             );
@@ -1098,6 +1184,16 @@ impl super::Field {
 
             let parallel_candidates =
                 can_parallel && statics.len() >= thread_count.saturating_mul(2);
+            // Filled by the GPU path when it is enabled; `None` keeps the
+            // scalar CPU loop authoritative.
+            let gpu_dots = self.try_gpu_dots(
+                &statics,
+                &routed_fp,
+                &counter_routed_fp,
+                &fp,
+                &routed_padic,
+            );
+            let precomputed_dots: Option<&[CandidateDots]> = gpu_dots.as_deref();
             let candidate_scores: Vec<f64> = {
                 let context = ScoreContext {
                     oscs: &self.oscs,
@@ -1120,6 +1216,7 @@ impl super::Field {
                     run2,
                     run3,
                     anchor_present,
+                    dots: precomputed_dots,
                 };
                 if parallel_candidates {
                     (0..statics.len())
@@ -1377,7 +1474,9 @@ impl super::Field {
             let osc_count = self.oscs.len();
             let dim_workers = self.effective_thread_count(dim);
             let gpcc_parallel = can_parallel && osc_count >= thread_count.saturating_mul(2);
-            let attraction_weight: Vec<f64> = if gpcc_parallel {
+            let attraction_weight: Vec<f64> = if let Some(similarities) = self.try_gpu_gpcc(&fp) {
+                gpcc_weights_from_similarities(&self.oscs, &similarities)
+            } else if gpcc_parallel {
                 (0..osc_count)
                     .into_par_iter()
                     .map(|i| gpcc_weight(&self.oscs[i], &fp, dim))
@@ -1395,8 +1494,11 @@ impl super::Field {
                     total_attr += *weight;
                 }
             }
-            let mut concept_attraction: Vec<Cx> = vec![Cx::ZERO; dim];
-            if !attracting.is_empty() {
+            let gpu_attraction = self.try_gpu_accumulate(&attraction_weight);
+            let used_gpu_attraction = gpu_attraction.is_some();
+            let mut concept_attraction: Vec<Cx> =
+                gpu_attraction.unwrap_or_else(|| vec![Cx::ZERO; dim]);
+            if !used_gpu_attraction && !attracting.is_empty() {
                 if dim_workers > 1 {
                     concept_attraction
                         .par_iter_mut()
@@ -1500,6 +1602,27 @@ impl super::Field {
 }
 
 /// One oscillator's condensation weight against the current state.
+/// Same weights as [`gpcc_weight`], from precomputed similarities (GPU path).
+fn gpcc_weights_from_similarities(
+    oscs: &[TokenOscillator],
+    similarities: &[f64],
+) -> Vec<f64> {
+    let mut weights = vec![0.0; oscs.len()];
+    for (i, oscillator) in oscs.iter().enumerate() {
+        if oscillator.token.len() <= 1
+            || is_structural_token(&oscillator.token)
+            || is_subword_continuation(&oscillator.token)
+        {
+            continue;
+        }
+        let similarity = similarities.get(i).copied().unwrap_or(0.0).max(0.0) as f64;
+        if similarity > 0.04 {
+            weights[i] = similarity * oscillator.strength / (1.0 + oscillator.error_ema);
+        }
+    }
+    weights
+}
+
 fn gpcc_weight(oscillator: &TokenOscillator, fp: &[Cx], dim: usize) -> f64 {
     // Structural tokens stay out of concept condensation: their keys are
     // context anchors, not concepts.

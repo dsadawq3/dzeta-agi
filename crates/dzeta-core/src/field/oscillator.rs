@@ -130,6 +130,7 @@ impl super::Field {
                 continue;
             }
             if !self.token_index.contains_key(token.as_str()) {
+                self.revision = self.revision.wrapping_add(1);
                 if self.oscs.len() >= self.max_osc {
                     self.drop_one();
                 }

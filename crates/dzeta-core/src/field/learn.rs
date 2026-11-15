@@ -71,6 +71,8 @@ impl super::Field {
     /// degenerate `context == current` pair pulls unrelated oscillators
     /// together.
     pub fn learn(&mut self, text: &str) {
+        // Learned vectors changed: invalidate the GPU candidate cache.
+        self.revision = self.revision.wrapping_add(1);
         let tokens = tokenize_code(text, text.len().min(2048));
         if tokens.len() < 3 {
             self.embed_tokens(&tokens);

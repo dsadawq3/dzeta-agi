@@ -75,25 +75,41 @@ Beyond the harness:
 * `learn()` counters, per-token `strength` and `error_ema` match an MSVC build
   to the last digits, with `mean_loss` within 2 ULP.
 
-## Performance
+## GPU acceleration (optional)
 
-Same machine, same model (`dzeta_tinystories_v3`, dim 2048, 4305 oscillators),
-greedy decoding, C++ built with `g++ -O3 -march=native -DDZETA_NATIVE_SIMD=1`:
+Build with the `gpu` feature and set `DZETA_GPU=1`:
 
-| | C++ reference | Rust port |
+```bash
+cargo build --release -p dzeta-cli --features gpu
+DZETA_GPU=1 dzeta bench --load-model model.dzeta.bin --tokens 32 --repeat 5
+```
+
+The card computes the seven per-candidate dot products (and the GPCC scan and
+accumulation); the CPU keeps the scoring formula, the rollout, sampling, state
+updates and persistence. Requires Vulkan (`dx12` works too, ~20% slower);
+`DZETA_GPU_BACKEND=vulkan|dx12` forces a backend. Without the feature the
+crate has no wgpu dependency at all.
+
+Measured on an RX 580 (`dzeta_tinystories_v3`, dim 2048, 4305 oscillators,
+greedy, 20 threads):
+
+| | ms/token | tokens/s |
 |---|---|---|
-| model load | 3.43 s | 0.83 s |
-| 4 threads, ms/token | 95.5 | 58.1 |
-| 20 threads, ms/token | 59.6 | 54.3 |
+| CPU | 61.3 | 16 |
+| CPU, earlier build before the GPU hooks | 54 | 18 |
+| **GPU (Vulkan)** | **13.4** | **74** |
 
-Both builds plateau around 20 threads: the remaining cost is memory traffic,
-not arithmetic — per token the scorer reads every candidate's key vectors
-several times (~0.8 GB), and GPCC adds two more full passes. Fusing those passes
-(or keeping candidate vectors in a packed, cache-friendly layout) is the next
-optimisation, not more threads.
+Generated text is identical to the CPU path on both greedy and temperature
+0.30 runs of 32 tokens, despite the f32 dots (max 5.7e-6 relative error,
+verified over the whole 4305 x 7 output matrix).
 
-Set `DZETA_PROFILE=1` to print the per-phase millisecond breakdown of a
-`forward()` call to stderr.
+Where the 13.4 ms goes per token on the GPU path: scoring + rollout +
+inhibition 5.6 ms (2.2 of it GPU), GPCC 1.8 ms (0.9 GPU), state reseed 1.5 ms,
+the rest is one-time geometry/statics amortised over the run. Every GPU call
+costs a fixed ~0.22 ms round trip (three calls per token), which sets the floor
+for the current split. Moving the rollout and inhibition dots to the card is
+the next step; a batched variant is capped around 1.3k tokens/s on this GPU by
+L2 re-reads (measured in `tools/gpu-batch`).
 
 ## Determinism and threading
 
