@@ -1,0 +1,49 @@
+binary:      ./dzeta-frozen.exe
+gpu feature: yes
+models dir:  C:\Users\PC MOD\Desktop\dzeta_work\dzeta-agi\benchmarks\models
+out dir:     run-frozen
+models:      2 of 4 selected
+
+== dzeta_tinystories_v3.dzeta.bin ==
+  OK   "the little robot" n=8 T=0.00: identical
+  OK   "the little robot" n=8 T=0.30: identical
+  OK   "the little robot" n=40 T=0.00: identical
+  DIFF "the little robot" n=40 T=0.30: 40 tokens, first diff @39: "." vs "!"
+  OK   "red apple" n=8 T=0.00: identical
+  OK   "red apple" n=8 T=0.30: identical
+  DIFF "red apple" n=40 T=0.00: 40 tokens, first diff @33: "." vs "!"
+  DIFF "red apple" n=40 T=0.30: 40 tokens, first diff @31: "\"" vs "!"
+  OK   "blue ocean waves" n=8 T=0.00: identical
+  OK   "blue ocean waves" n=8 T=0.30: identical
+  DIFF "blue ocean waves" n=40 T=0.00: 40 tokens, first diff @26: "!" vs "wished"
+  OK   "blue ocean waves" n=40 T=0.30: identical
+  OK   "if count" n=8 T=0.00: identical
+  OK   "if count" n=8 T=0.30: identical
+  DIFF "if count" n=40 T=0.00: 40 tokens, first diff @12: "," vs "!"
+  DIFF "if count" n=40 T=0.30: 40 tokens, first diff @11: "!" vs "ready"
+
+== dzeta_mbpp_code_v3.dzeta.bin ==
+  OK   "the little robot" n=8 T=0.00: identical
+  OK   "the little robot" n=8 T=0.30: identical
+  OK   "the little robot" n=40 T=0.00: identical
+  DIFF "the little robot" n=40 T=0.30: 40 tokens, first diff @18: "=" vs "*"
+  OK   "red apple" n=8 T=0.00: identical
+  OK   "red apple" n=8 T=0.30: identical
+  DIFF "red apple" n=40 T=0.00: 40 tokens, first diff @23: "," vs "'"
+  DIFF "red apple" n=40 T=0.30: 40 tokens, first diff @23: "," vs "'"
+  OK   "blue ocean waves" n=8 T=0.00: identical
+  OK   "blue ocean waves" n=8 T=0.30: identical
+  DIFF "blue ocean waves" n=40 T=0.00: 40 tokens, first diff @23: "," vs "'"
+  DIFF "blue ocean waves" n=40 T=0.30: 40 tokens, first diff @23: "," vs "'"
+  OK   "if count" n=8 T=0.00: identical
+  OK   "if count" n=8 T=0.30: identical
+  DIFF "if count" n=40 T=0.00: 40 tokens, first diff @17: "*" vs "<"
+  DIFF "if count" n=40 T=0.30: 40 tokens, first diff @23: "*" vs "|"
+
+wrote run-frozen\report.md and run-frozen\report.json
+
+=== summary ===
+dzeta_tinystories_v3.dzeta.bin: greedy 5/8 exact, sampled 6/8 >= 90%, worst first divergence index 39 ("the little robot", n=40, T=0.30)
+dzeta_mbpp_code_v3.dzeta.bin: greedy 5/8 exact, sampled 5/8 >= 90%, worst first divergence index 23 ("red apple", n=40, T=0.00)
+GPU half executed.
+verdict: FAIL

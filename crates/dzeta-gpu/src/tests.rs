@@ -1266,3 +1266,583 @@ fn accumulate_timing_4305x2048() {
     );
     assert!(ms > 0.0);
 }
+
+// ---------------------------------------------------------------------------
+// 8. the Weyl context transform (src/weyl.rs)
+//    seed_weyl_transform_from_signature: ampl (dim complex) + padic (dim real)
+// ---------------------------------------------------------------------------
+
+/// First `count` primes. The production table is the first 64 (2 .. 311).
+fn first_primes(count: usize) -> Vec<u32> {
+    let mut primes: Vec<u32> = Vec::with_capacity(count);
+    let mut candidate = 2u32;
+    while primes.len() < count {
+        if primes.iter().all(|p| candidate % p != 0) {
+            primes.push(candidate);
+        }
+        candidate += 1;
+    }
+    primes
+}
+
+/// Constants with the magnitude ranges of the real ones: theta reaches ~450 rad
+/// for the 64th prime, a zeta zero reaches ~1,420, energy is a sum of 32 cos^2
+/// terms (0..32). The exact values do not matter for parity; the ranges do, they
+/// are what makes a naive f32 phase computation lose 3% of the amplitude.
+fn weyl_constants(dim: usize, n: usize, seed: u64) -> WeylConstants {
+    let primes = first_primes(n);
+    let mut rng = Rng::new(seed);
+    let theta = primes
+        .iter()
+        .map(|&p| {
+            let t = f64::from(p);
+            // Riemann-Siegel asymptote, the same leading terms the model uses.
+            (0.5 * t * (t / std::f64::consts::TAU).ln()
+                - 0.5 * t
+                - std::f64::consts::PI / 8.0) as f32
+        })
+        .collect();
+    let energy = (0..n)
+        .map(|_| (4.0 + 12.0 * (rng.signed() + 1.0)) as f32)
+        .collect();
+    let padic_log = primes
+        .iter()
+        .map(|&p| (1.0 + f64::from(p % 997)).ln() as f32)
+        .collect();
+    let prime_phase = primes
+        .iter()
+        .map(|&p| (f64::from(p) * 0.017_453_3) as f32)
+        .collect();
+    let zeta_basis = (0..dim)
+        .map(|_| (14.0 + 1405.0 * (0.5 * (rng.signed() + 1.0))) as f32)
+        .collect();
+    WeylConstants {
+        primes,
+        theta,
+        energy,
+        padic_log,
+        prime_phase,
+        zeta_basis,
+    }
+}
+
+/// SplitMix64, byte-identical to the one the interference seeding uses.
+fn splitmix_ref(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// `p^-v_p(x)` with the reference's overshooting scaling loops.
+fn padic_norm_ref(x: f64, p: u32) -> f64 {
+    if p < 2 || !x.is_finite() {
+        return 0.0;
+    }
+    let mut ax = x.abs();
+    if ax < 1.0e-30 {
+        return 0.0;
+    }
+    let pf = f64::from(p);
+    let mut v = 0.0f64;
+    while ax > 1.0 {
+        ax /= pf;
+        v += 1.0;
+    }
+    while ax > 0.0 && ax < 1.0 {
+        ax *= pf;
+        v -= 1.0;
+    }
+    pf.powf(-v)
+}
+
+fn normalize_cx(values: &mut [(f64, f64)]) {
+    let norm2: f64 = values.iter().map(|(re, im)| re * re + im * im).sum();
+    if norm2 <= 1.0e-30 {
+        return;
+    }
+    let norm = norm2.sqrt();
+    for value in values.iter_mut() {
+        value.0 /= norm;
+        value.1 /= norm;
+    }
+}
+
+fn normalize_real(values: &mut [f64]) {
+    let norm2: f64 = values.iter().map(|v| v * v).sum();
+    if norm2 <= 1.0e-30 {
+        return;
+    }
+    let norm = norm2.sqrt();
+    for value in values.iter_mut() {
+        *value /= norm;
+    }
+}
+
+/// f64 reference of the whole transform, straight from `signature.rs`: the
+/// dither is the running recurrence restarted from its closed form every 64
+/// dimensions, and the interference fold follows `apply_dimensional_interference`.
+fn weyl_reference(
+    c: &WeylConstants,
+    signature: &[f64],
+    interference: Option<(f64, u64)>,
+) -> (Vec<f64>, Vec<f64>) {
+    let dim = c.zeta_basis.len();
+    let n = c.primes.len();
+    assert_eq!(signature.len(), n);
+
+    let mut charges = vec![0.0f64; n];
+    let mut weight = vec![0.0f64; n];
+    let mut padic_base = 0.0f64;
+    for i in 0..n {
+        let charge = signature[i];
+        let act = (0.45 + 0.35 * charge.abs()).clamp(0.0, 1.0);
+        charges[i] = charge;
+        weight[i] = act * f64::from(c.energy[i]);
+        let coordinate = f64::from(c.padic_log[i]) * (1.0 + charge);
+        let prime = c.primes[i] % 997 + 2;
+        padic_base += act * f64::from(c.energy[i]) * padic_norm_ref(coordinate, prime);
+    }
+    let mut padic = vec![0.0f64; dim];
+    if padic_base.abs() > 1.0e-30 {
+        for value in padic.iter_mut() {
+            *value = padic_base;
+        }
+    }
+
+    let mut step_sin = vec![0.0f64; n];
+    let mut step_cos = vec![0.0f64; n];
+    for i in 0..n {
+        let q = charges[i] * 12.9898;
+        step_sin[i] = q.sin();
+        step_cos[i] = q.cos();
+    }
+
+    let mut ampl = vec![(0.0f64, 0.0f64); dim];
+    let mut dither_sin = vec![0.0f64; n];
+    let mut dither_cos = vec![0.0f64; n];
+    let init = |z0: usize, sin: &mut [f64], cos: &mut [f64]| {
+        for i in 0..n {
+            let start = charges[i] * (z0 as f64 + 1.0) * 12.9898 + f64::from(c.prime_phase[i]);
+            sin[i] = start.sin();
+            cos[i] = start.cos();
+        }
+    };
+    init(0, &mut dither_sin, &mut dither_cos);
+    for z in 0..dim {
+        if z != 0 && z % 64 == 0 {
+            init(z, &mut dither_sin, &mut dither_cos);
+        }
+        let zr = f64::from(c.zeta_basis[z]);
+        let mut sum_re = 0.0f64;
+        let mut sum_im = 0.0f64;
+        for i in 0..n {
+            let phase = f64::from(c.theta[i]) * zr + charges[i] * 0.5 + 0.03 * dither_sin[i];
+            sum_re += weight[i] * phase.cos();
+            sum_im += weight[i] * phase.sin();
+        }
+        ampl[z] = (sum_re, sum_im);
+        for i in 0..n {
+            let next_sin = dither_sin[i] * step_cos[i] + dither_cos[i] * step_sin[i];
+            let next_cos = dither_cos[i] * step_cos[i] - dither_sin[i] * step_sin[i];
+            dither_sin[i] = next_sin;
+            dither_cos[i] = next_cos;
+        }
+    }
+    normalize_cx(&mut ampl);
+
+    if let Some((strength, impulse_hash)) = interference {
+        if strength > 0.0 && dim >= 8 {
+            let source = ampl.clone();
+            let count = source.len();
+            let mut state = impulse_hash ^ ((count as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut next_shift = || (1 + (splitmix_ref(&mut state) % (count as u64 - 1))) as usize;
+            let shift_a = next_shift();
+            let shift_b = next_shift();
+            let shift_c = next_shift();
+            let mut stride = next_shift();
+            if stride & 1 == 0 {
+                stride += 1;
+            }
+            if stride >= count {
+                stride = 1;
+            }
+            let dim_gain = ((count as f64 + 2.0).log2() / 194.0f64.log2()).sqrt();
+            let strength = (strength * dim_gain).min(0.65);
+            let fold_scale = (count as f64).sqrt();
+            for z in 0..count {
+                let ia = (z + shift_a) % count;
+                let ib = (z * stride + shift_b) % count;
+                let ic = (z + shift_c) % count;
+                let charge = signature[z % signature.len()];
+                let gate = 0.55 + 0.45 * charge.abs();
+                let (pg_re, pg_im) = (1.0 + 0.15 * charge, 0.35 * charge);
+                let (ar, ai) = source[ia];
+                let (br, bi) = source[ib];
+                let (zr, zi) = source[z];
+                let (cr, ci) = source[ic];
+                let folded = (
+                    fold_scale * ((ar * br + ai * bi) + 0.5 * (zr * cr + zi * ci)),
+                    fold_scale * ((ai * br - ar * bi) + 0.5 * (zi * cr - zr * ci)),
+                );
+                let rotated = (
+                    pg_re * folded.0 - pg_im * folded.1,
+                    pg_re * folded.1 + pg_im * folded.0,
+                );
+                ampl[z] = (
+                    zr + strength * gate * rotated.0,
+                    zi + strength * gate * rotated.1,
+                );
+            }
+            normalize_cx(&mut ampl);
+        }
+    }
+
+    normalize_real(&mut padic);
+    let mut ampl_flat = Vec::with_capacity(dim * 2);
+    for (re, im) in ampl {
+        ampl_flat.push(re);
+        ampl_flat.push(im);
+    }
+    (ampl_flat, padic)
+}
+
+/// Builds a Weyl transform or prints why the GPU assertions are skipped.
+fn weyl_or_skip(dim: usize, constants: &WeylConstants) -> Option<GpuWeyl> {
+    match GpuWeyl::new(dim, constants) {
+        Ok(gpu) => {
+            println!(
+                "[weyl] {} | dim {dim}, n {}",
+                gpu.adapter_summary(),
+                gpu.n()
+            );
+            Some(gpu)
+        }
+        Err(e) => {
+            eprintln!("[weyl] skipped dim {dim}: {e}");
+            None
+        }
+    }
+}
+
+/// Elementwise check against the f64 reference: relative 1e-4 with a 1e-6
+/// absolute floor (the floor is what a component produced by cancellation needs;
+/// a relative bound there measures the cancellation, not the kernel).
+fn weyl_check(tag: &str, got: &[f32], want: &[f64]) -> (f64, f64) {
+    assert_eq!(got.len(), want.len(), "{tag}: length mismatch");
+    let mut worst_rel = 0.0f64;
+    let mut worst_abs = 0.0f64;
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        let diff = (*g as f64 - *w).abs();
+        worst_abs = worst_abs.max(diff);
+        if w.abs() >= 1.0e-3 {
+            worst_rel = worst_rel.max(diff / w.abs());
+        }
+        assert!(
+            diff <= 1.0e-4 * w.abs() + 1.0e-6,
+            "{tag}[{i}]: gpu={g:e} reference={w:e} rel={:e} abs={diff:e}",
+            diff / w.abs().max(1.0e-30)
+        );
+    }
+    (worst_rel, worst_abs)
+}
+
+/// `(rms of the reference, rms of the error, best-fit scale)`: a scale far from 1
+/// means a normalisation difference, an error rms near the reference rms means
+/// the values themselves disagree.
+fn weyl_stats(got: &[f32], want: &[f64]) -> (f64, f64, f64) {
+    let (mut ref2, mut err2, mut dot) = (0.0f64, 0.0f64, 0.0f64);
+    for (g, w) in got.iter().zip(want.iter()) {
+        let g = f64::from(*g);
+        ref2 += w * w;
+        err2 += (g - w) * (g - w);
+        dot += g * w;
+    }
+    ((ref2 / got.len() as f64).sqrt(), (err2 / got.len() as f64).sqrt(), dot / ref2)
+}
+
+fn weyl_fixture(dim: usize, seed: u64) -> (WeylConstants, Vec<f32>) {
+    let n = 64usize;
+    let constants = weyl_constants(dim, n, seed);
+    let mut rng = Rng::new(seed ^ 0x9e37_79b9_7f4a_7c15);
+    let signature: Vec<f32> = (0..n).map(|_| rng.signed() as f32).collect();
+    (constants, signature)
+}
+
+#[test]
+fn weyl_matches_cpu_reference() {
+    let mut worst_rel = 0.0f64;
+    let mut worst_abs = 0.0f64;
+    let mut ran = 0usize;
+
+    for dim in [64usize, 2048usize] {
+        let (constants, signature) = weyl_fixture(dim, 0x5eed_0000 + dim as u64);
+        let signature64: Vec<f64> = signature.iter().map(|v| f64::from(*v)).collect();
+
+        let Some(mut gpu) = weyl_or_skip(dim, &constants) else {
+            continue;
+        };
+        assert_eq!(gpu.dim(), dim);
+        assert_eq!(gpu.n(), 64);
+
+        for (tag, interference) in [
+            ("di off", None),
+            ("di on", Some((0.18f32, 0x1234_5678_9abc_def0u64))),
+        ] {
+            let want = weyl_reference(
+                &constants,
+                &signature64,
+                interference.map(|(s, h)| (f64::from(s), h)),
+            );
+            let out = gpu
+                .run(&signature, interference)
+                .unwrap_or_else(|e| panic!("{dim} {tag}: {e}"));
+            assert_eq!(out.ampl.len(), dim * 2, "{dim} {tag}: ampl length");
+            assert_eq!(out.padic.len(), dim, "{dim} {tag}: padic length");
+
+            let label = format!("weyl {dim} {tag}");
+            let (rel_a, abs_a) = weyl_check(&format!("{label} ampl"), &out.ampl, &want.0);
+            let (rel_p, abs_p) = weyl_check(&format!("{label} padic"), &out.padic, &want.1);
+            let (rms_ref, rms_err, scale) = weyl_stats(&out.ampl, &want.0);
+            println!(
+                "{label}: max rel {:.3e} (ampl) / {:.3e} (padic), max abs {:.3e} / {:.3e}, \
+                 rms ref {rms_ref:.3e} err {rms_err:.3e} (rel {:.2e}), scale {:.9}, \
+                 {} dispatch(es)",
+                rel_a.max(rel_p),
+                rel_p,
+                abs_a.max(abs_p),
+                abs_p,
+                rms_err / rms_ref,
+                scale,
+                gpu.dispatch_count()
+            );
+            worst_rel = worst_rel.max(rel_a.max(rel_p));
+            worst_abs = worst_abs.max(abs_a.max(abs_p));
+            ran += 1;
+        }
+    }
+
+    if ran == 0 {
+        eprintln!("[weyl] no adapter available, accuracy test skipped");
+        return;
+    }
+    println!(
+        "[weyl] worst relative error across all cases: {worst_rel:.3e}, max abs {worst_abs:.3e}"
+    );
+    assert!(worst_rel <= 1.0e-4, "weyl worst relative error {worst_rel:e}");
+}
+
+#[test]
+fn weyl_is_deterministic() {
+    let dim = 2048usize;
+    let (constants, signature) = weyl_fixture(dim, 0x0de7_e3d1);
+    let Some(mut gpu) = weyl_or_skip(dim, &constants) else {
+        return;
+    };
+    for interference in [None, Some((0.18f32, 0xdead_beef_cafe_f00du64))] {
+        let first = gpu.run(&signature, interference).expect("first run");
+        let second = gpu.run(&signature, interference).expect("second run");
+        assert_eq!(
+            bits(&first.ampl),
+            bits(&second.ampl),
+            "ampl is not reproducible"
+        );
+        assert_eq!(
+            bits(&first.padic),
+            bits(&second.padic),
+            "padic is not reproducible"
+        );
+    }
+    println!("[weyl] two runs of the same signature are bit-identical (DI off and on)");
+}
+
+#[test]
+fn weyl_validates_shapes() {
+    let dim = 512usize;
+    let (constants, signature) = weyl_fixture(dim, 0x5a5a_1234);
+
+    // Constants are validated before any device work, so these run without a GPU.
+    let mut short = constants.clone();
+    short.theta.pop();
+    match GpuWeyl::new(dim, &short) {
+        Err(GpuError::Shape {
+            what,
+            expected,
+            got,
+        }) => {
+            assert_eq!((what, expected, got), ("theta", 64, 63));
+        }
+        other => panic!("short theta must be GpuError::Shape, got {:?}", other.err()),
+    }
+    let mut short = constants.clone();
+    short.zeta_basis.pop();
+    assert!(matches!(
+        GpuWeyl::new(dim, &short),
+        Err(GpuError::Shape {
+            what: "zeta_basis",
+            ..
+        })
+    ));
+    let mut empty = constants.clone();
+    empty.primes.clear();
+    empty.theta.clear();
+    empty.energy.clear();
+    empty.padic_log.clear();
+    empty.prime_phase.clear();
+    assert!(matches!(
+        GpuWeyl::new(dim, &empty),
+        Err(GpuError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        GpuWeyl::new(0, &constants),
+        Err(GpuError::Unsupported { .. })
+    ));
+
+    let Some(mut gpu) = weyl_or_skip(dim, &constants) else {
+        return;
+    };
+
+    let short_sig = &signature[..signature.len() - 1];
+    let err = gpu
+        .run(short_sig, None)
+        .expect_err("short signature must be rejected");
+    match &err {
+        GpuError::Shape {
+            what,
+            expected,
+            got,
+        } => {
+            assert_eq!(*what, "signature");
+            assert_eq!(*expected, 64);
+            assert_eq!(*got, 63);
+        }
+        other => panic!("expected GpuError::Shape, got {other:?}"),
+    }
+    println!("[weyl] signature shape error: {err}");
+    assert!(matches!(
+        gpu.run(&vec![0.0f32; 65], None),
+        Err(GpuError::Shape {
+            what: "signature",
+            ..
+        })
+    ));
+
+    // A valid run still works after the rejected ones.
+    let out = gpu.run(&signature, None).expect("valid run");
+    assert_eq!(out.ampl.len(), dim * 2);
+}
+
+#[test]
+fn weyl_reuses_buffers() {
+    let dim = 2048usize;
+    let (constants, signature_a) = weyl_fixture(dim, 0x1357_9bdf);
+    // A second signature that is not a copy of the first.
+    let signature_b: Vec<f32> = signature_a
+        .iter()
+        .enumerate()
+        .map(|(i, v)| if i % 2 == 0 { -*v } else { *v * 0.5 })
+        .collect();
+    let signal64 = |s: &[f32]| -> Vec<f64> { s.iter().map(|v| f64::from(*v)).collect() };
+
+    let Some(mut gpu) = weyl_or_skip(dim, &constants) else {
+        return;
+    };
+    // One upload of the constants (inside `new`), two signatures through the same
+    // buffers, DI on so every stage of the pipeline is exercised twice.
+    let interference = Some((0.14f32, 0x2468_ace0_1357_9bdf_u64));
+    let want_a = weyl_reference(
+        &constants,
+        &signal64(&signature_a),
+        interference.map(|(s, h)| (f64::from(s), h)),
+    );
+    let want_b = weyl_reference(
+        &constants,
+        &signal64(&signature_b),
+        interference.map(|(s, h)| (f64::from(s), h)),
+    );
+    assert!(
+        (want_a.0[0] - want_b.0[0]).abs() > 1.0e-9,
+        "the two signatures are not distinct"
+    );
+
+    let out_a = gpu.run(&signature_a, interference).expect("run a");
+    let (rel_a, _) = weyl_check("signature-a ampl", &out_a.ampl, &want_a.0);
+    weyl_check("signature-a padic", &out_a.padic, &want_a.1);
+
+    let out_b = gpu.run(&signature_b, interference).expect("run b");
+    let (rel_b, _) = weyl_check("signature-b ampl", &out_b.ampl, &want_b.0);
+    weyl_check("signature-b padic", &out_b.padic, &want_b.1);
+
+    let out_a2 = gpu.run(&signature_a, interference).expect("run a again");
+    let (rel_a2, _) = weyl_check("signature-a again ampl", &out_a2.ampl, &want_a.0);
+    assert_eq!(bits(&out_a.ampl), bits(&out_a2.ampl));
+    println!(
+        "[weyl] one constants upload, three runs: worst rel {:.3e} / {:.3e} / {:.3e}",
+        rel_a.max(rel_b).max(rel_a2),
+        rel_b,
+        rel_a2
+    );
+    assert!(rel_a.max(rel_b).max(rel_a2) <= 1.0e-4);
+}
+
+#[test]
+fn weyl_timing_2048() {
+    let dim = 2048usize;
+    let (constants, signature) = weyl_fixture(dim, 0xfeed_face_2048_0001);
+    let signature64: Vec<f64> = signature.iter().map(|v| f64::from(*v)).collect();
+
+    let Some(mut gpu) = weyl_or_skip(dim, &constants) else {
+        return;
+    };
+    println!(
+        "[weyl] phase table {:.0} KB (n 64 x dim {dim}, uploaded once)",
+        (64.0 * dim as f64 * 4.0) / 1024.0
+    );
+
+    // Correctness first, on the exact shape that is timed.
+    let want = weyl_reference(&constants, &signature64, None);
+    let out = gpu.run(&signature, None).expect("first run");
+    let (rel, abs) = weyl_check("timed ampl", &out.ampl, &want.0);
+    weyl_check("timed padic", &out.padic, &want.1);
+    println!(
+        "[weyl] full-array check dim {dim}, n 64, DI off: max rel {rel:.3e}, max abs {abs:.3e}"
+    );
+
+    // Polaris ramps its clocks for a few hundred ms, so warm up on wall time.
+    let warm = std::time::Instant::now();
+    let mut warmups = 0u32;
+    while warm.elapsed() < std::time::Duration::from_millis(300) {
+        gpu.run(&signature, None).expect("warmup");
+        warmups += 1;
+    }
+
+    const ITERS: u32 = 20;
+    let start = std::time::Instant::now();
+    for _ in 0..ITERS {
+        std::hint::black_box(gpu.run(&signature, None).expect("timed run"));
+    }
+    let ms_plain = start.elapsed().as_secs_f64() * 1000.0 / f64::from(ITERS);
+
+    let interference = Some((0.18f32, 0x1234_5678_9abc_def0_u64));
+    let warm = std::time::Instant::now();
+    while warm.elapsed() < std::time::Duration::from_millis(200) {
+        gpu.run(&signature, interference).expect("warmup");
+    }
+    let start = std::time::Instant::now();
+    for _ in 0..ITERS {
+        std::hint::black_box(gpu.run(&signature, interference).expect("timed run"));
+    }
+    let ms_di = start.elapsed().as_secs_f64() * 1000.0 / f64::from(ITERS);
+
+    println!(
+        "[weyl] run(): {ms_plain:.3} ms DI off (3 dispatches), {ms_di:.3} ms DI on (5 dispatches)\n\
+         [weyl]   dim {dim}, n 64, {warmups} warmup runs; the CPU step it replaces costs \
+         1.5-2.0 ms\n\
+         [weyl]   {:.1} transforms/s DI off",
+        1000.0 / ms_plain
+    );
+    // A sanity bound, not a benchmark: a wrong shape lands far above it.
+    assert!(ms_plain < 1.0, "DI-off run took {ms_plain:.3} ms");
+    assert!(ms_di < 1.0, "DI-on run took {ms_di:.3} ms");
+}

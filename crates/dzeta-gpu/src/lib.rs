@@ -861,5 +861,7 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 mod tests;
 
 pub mod keys;
+pub mod weyl;
 
 pub use keys::GpuKeys;
+pub use weyl::{GpuWeyl, WeylConstants, WeylOutput};

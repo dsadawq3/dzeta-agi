@@ -1,0 +1,12 @@
+[package]
+name = "model-parity"
+version = "0.1.0"
+edition = "2021"
+description = "CPU/GPU generation parity harness for DZETA models"
+license = "MIT"
+
+# Deliberately its own workspace root, like tools/gpu-probe: the harness is a
+# measurement tool and must not pull anything into the main dzeta workspace.
+[workspace]
+
+[dependencies]

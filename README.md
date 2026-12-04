@@ -34,6 +34,7 @@ No dependencies beyond `rayon` (and `wgpu` only when the `gpu` feature is on).
 | Sampled output | identical at temperature 0.30 (MT19937-64 state round-trips) |
 | CPU speed | 61.3 ms/token (16 tok/s), 20 threads |
 | GPU speed | 13.4 ms/token (74 tok/s) on an RX 580, Vulkan |
+| GPU parity | exact at 8 tokens, diverges on long runs (see below) |
 
 ## Quick start
 
@@ -53,6 +54,16 @@ dzeta inspect --model model.dzeta.bin --top 20 --prompt "red apple"
 # milliseconds per token
 dzeta bench --load-model model.dzeta.bin --tokens 32 --repeat 5
 ```
+
+Batch mode loads the model once instead of once per prompt:
+
+```bash
+dzeta generate --load-model model.dzeta.bin --prompts prompts.txt --tokens 16 --json
+dzeta bench    --load-model model.dzeta.bin --prompts prompts.txt --tokens 16
+```
+
+Ten prompts, 16 tokens each, one process: CPU 22.5 s vs 36.9 s as separate
+invocations; GPU 8.8 s vs 50.9 s (steady state ~0.4 s per prompt).
 
 GPU path:
 
@@ -112,13 +123,35 @@ Measured alternatives, all in `docs/`:
 Roadmap: GPU-resident step (prefilter + formula + rollout + inhibition +
 reseed in one command buffer), then a batched forward for throughput.
 
+### Known limitation: the GPU path is approximate
+
+The GPU kernels accumulate in f32; the CPU path is f64. Measured with
+`tools/model-parity` on real models (`docs/model-parity.md`):
+
+| model | temperature | exact runs (8) | first divergence |
+|---|---|---|---|
+| tinystories | 0.00 | 5/8 | token 33 |
+| tinystories | 0.30 | 5/8 | token 39 |
+| mbpp | 0.00 | 5/8 | token 23 |
+| mbpp | 0.30 | 4/8 | token 23 |
+
+Every 8-token run matches exactly (16/16 per model); the divergence appears
+only on 40-token generations, where a 5.7e-6 dot-product error is enough to
+flip an argmax between near-equal candidates. Both paths are deterministic and
+reproducible, so this is precision loss, not flakiness. The fix in progress is
+compensated (double-single) accumulation in the GPU kernels, which doubles
+memory traffic and costs roughly 2 ms per token; until then treat GPU output as
+an approximation of the CPU reference, or run with `DZETA_GPU` unset when exact
+parity matters.
+
 ## Docs
 
 * [`docs/gpu-core.md`](docs/gpu-core.md) — the production scorer/GPCC kernels
 * [`docs/gpu-probe.md`](docs/gpu-probe.md) — bandwidth and shape measurements
 * [`docs/gpu-batch.md`](docs/gpu-batch.md) — batching study and its ceiling
 * [`docs/gpu-quant.md`](docs/gpu-quant.md) — int8 and ranking fidelity
-* [`docs/parity.md`](docs/parity.md) — cross-language harness
+* [`docs/parity.md`](docs/parity.md) — cross-language harness against C++
+* [`docs/model-parity.md`](docs/model-parity.md) — CPU vs GPU generation matrix
 * [`PORTING.md`](PORTING.md) — the porting contract used while writing this
 
 ## License

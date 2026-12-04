@@ -13,6 +13,7 @@ mod generate;
 mod inspect;
 mod output;
 mod parity;
+mod prompts;
 mod train;
 
 use std::process::ExitCode;
@@ -31,7 +32,7 @@ fn help_text() -> String {
          commands:\n  \
          parity-dump   emit the deterministic dump compared against dump.exe\n  \
          train         stream a corpus into a field and save the model\n  \
-         generate      continue a prompt from a saved model\n  \
+         generate      continue a prompt or a prompt file from a saved model\n  \
          inspect       print model stats, top tokens, links and prompt outputs\n  \
          bench         time forward() per token on a saved model\n\
          \n\
