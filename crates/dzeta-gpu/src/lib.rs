@@ -69,6 +69,12 @@
 //! one key vector per candidate. It shares this crate's adapter selection, kernel
 //! shape and 64-lane reduction rule, and it is the same shape the probe measured
 //! at 0.46 - 0.50 ms for 4305 x 2048.
+//!
+//! [`weyl::GpuWeyl`] is the Weyl context transform: the per-token amplitude and
+//! p-adic seed vectors the CPU otherwise builds in 1.5-2.0 ms. It keeps the same
+//! workgroup shape and reduction rule, and carries its own two-float phase
+//! arithmetic because the transform's `theta * zeta_basis` product reaches 6e5
+//! radians, where an f32 ulp is larger than the phase itself.
 
 use std::fmt;
 

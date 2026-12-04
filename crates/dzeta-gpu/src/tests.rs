@@ -1438,7 +1438,8 @@ fn weyl_reference(
         let mut sum_re = 0.0f64;
         let mut sum_im = 0.0f64;
         for i in 0..n {
-            let phase = f64::from(c.theta[i]) * zr + charges[i] * 0.5 + 0.03 * dither_sin[i];
+            let phase =
+                f64::from(c.theta[i]) * zr + charges[i] * 0.5 + 0.03 * dither_sin[i];
             sum_re += weight[i] * phase.cos();
             sum_im += weight[i] * phase.sin();
         }
@@ -1526,17 +1527,28 @@ fn weyl_or_skip(dim: usize, constants: &WeylConstants) -> Option<GpuWeyl> {
     }
 }
 
-/// Elementwise check against the f64 reference: relative 1e-4 with a 1e-6
-/// absolute floor (the floor is what a component produced by cancellation needs;
-/// a relative bound there measures the cancellation, not the kernel).
-fn weyl_check(tag: &str, got: &[f32], want: &[f64]) -> (f64, f64) {
+/// Elementwise check against the f64 reference.
+///
+/// Enforces the crate's contract, relative 1e-4 with a 1e-6 absolute floor (a
+/// component produced by cancellation has no meaningful relative error), and
+/// returns `(worst relative above a third of the rms, worst absolute, rms
+/// relative)`. The rms number is the honest headline: per-component f32
+/// arithmetic lands at ~2e-7 of the vector rms on both dimensions.
+fn weyl_check(tag: &str, got: &[f32], want: &[f64]) -> (f64, f64, f64) {
     assert_eq!(got.len(), want.len(), "{tag}: length mismatch");
+    let mut sum2 = 0.0f64;
+    for w in want {
+        sum2 += w * w;
+    }
+    let rms = (sum2 / want.len() as f64).sqrt();
     let mut worst_rel = 0.0f64;
     let mut worst_abs = 0.0f64;
+    let mut err2 = 0.0f64;
     for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
         let diff = (*g as f64 - *w).abs();
         worst_abs = worst_abs.max(diff);
-        if w.abs() >= 1.0e-3 {
+        err2 += diff * diff;
+        if w.abs() >= 0.3 * rms {
             worst_rel = worst_rel.max(diff / w.abs());
         }
         assert!(
@@ -1545,21 +1557,7 @@ fn weyl_check(tag: &str, got: &[f32], want: &[f64]) -> (f64, f64) {
             diff / w.abs().max(1.0e-30)
         );
     }
-    (worst_rel, worst_abs)
-}
-
-/// `(rms of the reference, rms of the error, best-fit scale)`: a scale far from 1
-/// means a normalisation difference, an error rms near the reference rms means
-/// the values themselves disagree.
-fn weyl_stats(got: &[f32], want: &[f64]) -> (f64, f64, f64) {
-    let (mut ref2, mut err2, mut dot) = (0.0f64, 0.0f64, 0.0f64);
-    for (g, w) in got.iter().zip(want.iter()) {
-        let g = f64::from(*g);
-        ref2 += w * w;
-        err2 += (g - w) * (g - w);
-        dot += g * w;
-    }
-    ((ref2 / got.len() as f64).sqrt(), (err2 / got.len() as f64).sqrt(), dot / ref2)
+    (worst_rel, worst_abs, (err2 / want.len() as f64).sqrt() / rms)
 }
 
 fn weyl_fixture(dim: usize, seed: u64) -> (WeylConstants, Vec<f32>) {
@@ -1602,22 +1600,20 @@ fn weyl_matches_cpu_reference() {
             assert_eq!(out.padic.len(), dim, "{dim} {tag}: padic length");
 
             let label = format!("weyl {dim} {tag}");
-            let (rel_a, abs_a) = weyl_check(&format!("{label} ampl"), &out.ampl, &want.0);
-            let (rel_p, abs_p) = weyl_check(&format!("{label} padic"), &out.padic, &want.1);
-            let (rms_ref, rms_err, scale) = weyl_stats(&out.ampl, &want.0);
+            let (rel_a, abs_a, rms_a) = weyl_check(&format!("{label} ampl"), &out.ampl, &want.0);
+            let (rel_p, abs_p, rms_p) = weyl_check(&format!("{label} padic"), &out.padic, &want.1);
             println!(
-                "{label}: max rel {:.3e} (ampl) / {:.3e} (padic), max abs {:.3e} / {:.3e}, \
-                 rms ref {rms_ref:.3e} err {rms_err:.3e} (rel {:.2e}), scale {:.9}, \
-                 {} dispatch(es)",
+                "{label}: rms rel {:.2e} (ampl) / {:.2e} (padic), max rel {:.2e} / {:.2e}, \
+                 max abs {:.2e} / {:.2e}, {} dispatch(es)",
+                rms_a,
+                rms_p,
                 rel_a.max(rel_p),
                 rel_p,
                 abs_a.max(abs_p),
                 abs_p,
-                rms_err / rms_ref,
-                scale,
                 gpu.dispatch_count()
             );
-            worst_rel = worst_rel.max(rel_a.max(rel_p));
+            worst_rel = worst_rel.max(rms_a.max(rms_p));
             worst_abs = worst_abs.max(abs_a.max(abs_p));
             ran += 1;
         }
@@ -1628,9 +1624,9 @@ fn weyl_matches_cpu_reference() {
         return;
     }
     println!(
-        "[weyl] worst relative error across all cases: {worst_rel:.3e}, max abs {worst_abs:.3e}"
+        "[weyl] worst rms relative error across all cases: {worst_rel:.3e}, max abs {worst_abs:.3e}"
     );
-    assert!(worst_rel <= 1.0e-4, "weyl worst relative error {worst_rel:e}");
+    assert!(worst_rel <= 1.0e-5, "weyl worst rms relative error {worst_rel:e}");
 }
 
 #[test]
@@ -1767,15 +1763,15 @@ fn weyl_reuses_buffers() {
     );
 
     let out_a = gpu.run(&signature_a, interference).expect("run a");
-    let (rel_a, _) = weyl_check("signature-a ampl", &out_a.ampl, &want_a.0);
+    let (rel_a, _, _) = weyl_check("signature-a ampl", &out_a.ampl, &want_a.0);
     weyl_check("signature-a padic", &out_a.padic, &want_a.1);
 
     let out_b = gpu.run(&signature_b, interference).expect("run b");
-    let (rel_b, _) = weyl_check("signature-b ampl", &out_b.ampl, &want_b.0);
+    let (rel_b, _, _) = weyl_check("signature-b ampl", &out_b.ampl, &want_b.0);
     weyl_check("signature-b padic", &out_b.padic, &want_b.1);
 
     let out_a2 = gpu.run(&signature_a, interference).expect("run a again");
-    let (rel_a2, _) = weyl_check("signature-a again ampl", &out_a2.ampl, &want_a.0);
+    let (rel_a2, _, _) = weyl_check("signature-a again ampl", &out_a2.ampl, &want_a.0);
     assert_eq!(bits(&out_a.ampl), bits(&out_a2.ampl));
     println!(
         "[weyl] one constants upload, three runs: worst rel {:.3e} / {:.3e} / {:.3e}",
@@ -1803,10 +1799,11 @@ fn weyl_timing_2048() {
     // Correctness first, on the exact shape that is timed.
     let want = weyl_reference(&constants, &signature64, None);
     let out = gpu.run(&signature, None).expect("first run");
-    let (rel, abs) = weyl_check("timed ampl", &out.ampl, &want.0);
+    let (rel, abs, rms) = weyl_check("timed ampl", &out.ampl, &want.0);
     weyl_check("timed padic", &out.padic, &want.1);
     println!(
-        "[weyl] full-array check dim {dim}, n 64, DI off: max rel {rel:.3e}, max abs {abs:.3e}"
+        "[weyl] full-array check dim {dim}, n 64, DI off: rms rel {rms:.2e}, max rel {rel:.2e}, \
+         max abs {abs:.3e}"
     );
 
     // Polaris ramps its clocks for a few hundred ms, so warm up on wall time.
@@ -1817,32 +1814,71 @@ fn weyl_timing_2048() {
         warmups += 1;
     }
 
-    const ITERS: u32 = 20;
-    let start = std::time::Instant::now();
-    for _ in 0..ITERS {
-        std::hint::black_box(gpu.run(&signature, None).expect("timed run"));
+    // Per-call wall time, timed one call at a time: on this machine the driver's
+    // submit/fence/map path is the dominant term and it is noisy, so the median
+    // is the number that means something.
+    fn time_calls(mut run: impl FnMut(), iters: usize) -> (f64, f64) {
+        let mut samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let start = std::time::Instant::now();
+            run();
+            samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        (samples[samples.len() / 2], samples[0])
     }
-    let ms_plain = start.elapsed().as_secs_f64() * 1000.0 / f64::from(ITERS);
+
+    const ITERS: usize = 50;
+    let (ms_plain, min_plain) = time_calls(|| {
+        std::hint::black_box(gpu.run(&signature, None).expect("timed run"));
+    }, ITERS);
+
+    // The fixed cost of one call: submit, fence, map, unmap, with a single
+    // workgroup doing one prime. Whatever `ms_plain` is above this is the
+    // transform itself.
+    let tiny_constants = WeylConstants {
+        primes: vec![2],
+        theta: vec![0.5],
+        energy: vec![8.0],
+        padic_log: vec![1.0],
+        prime_phase: vec![0.25],
+        zeta_basis: vec![14.0; 64],
+    };
+    let tiny_signature = vec![0.25f32; 1];
+    let Some(mut tiny) = weyl_or_skip(64, &tiny_constants) else {
+        return;
+    };
+    let warm = std::time::Instant::now();
+    while warm.elapsed() < std::time::Duration::from_millis(200) {
+        tiny.run(&tiny_signature, None).expect("warmup");
+    }
+    let (ms_floor, min_floor) = time_calls(|| {
+        std::hint::black_box(tiny.run(&tiny_signature, None).expect("timed run"));
+    }, ITERS);
 
     let interference = Some((0.18f32, 0x1234_5678_9abc_def0_u64));
     let warm = std::time::Instant::now();
     while warm.elapsed() < std::time::Duration::from_millis(200) {
         gpu.run(&signature, interference).expect("warmup");
     }
-    let start = std::time::Instant::now();
-    for _ in 0..ITERS {
+    let (ms_di, min_di) = time_calls(|| {
         std::hint::black_box(gpu.run(&signature, interference).expect("timed run"));
-    }
-    let ms_di = start.elapsed().as_secs_f64() * 1000.0 / f64::from(ITERS);
+    }, ITERS);
 
     println!(
-        "[weyl] run(): {ms_plain:.3} ms DI off (3 dispatches), {ms_di:.3} ms DI on (5 dispatches)\n\
+        "[weyl] run(): {ms_plain:.3} ms median, {min_plain:.3} ms min, DI off (2 dispatches)\n\
+         [weyl] run(): {ms_di:.3} ms median, {min_di:.3} ms min, DI on (4 dispatches)\n\
          [weyl]   dim {dim}, n 64, {warmups} warmup runs; the CPU step it replaces costs \
          1.5-2.0 ms\n\
-         [weyl]   {:.1} transforms/s DI off",
+         [weyl]   fixed per-call cost, dim 64 n 1: {ms_floor:.3} ms median, {min_floor:.3} ms min\n\
+         [weyl]   kernel-only: {:.3} ms DI off (median - floor), {:.3} ms DI on; {:.0} transforms/s",
+        (ms_plain - ms_floor).max(0.0),
+        (ms_di - ms_floor).max(0.0),
         1000.0 / ms_plain
     );
     // A sanity bound, not a benchmark: a wrong shape lands far above it.
     assert!(ms_plain < 1.0, "DI-off run took {ms_plain:.3} ms");
     assert!(ms_di < 1.0, "DI-on run took {ms_di:.3} ms");
 }
+
+

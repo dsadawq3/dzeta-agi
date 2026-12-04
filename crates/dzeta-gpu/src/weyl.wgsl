@@ -8,45 +8,62 @@
 //   act[i]   = clamp(0.45 + 0.35*|charge[i]|, 0, 1)
 //   weight[i]= act[i] * energy[i]
 //
-// The reference (`seed_weyl_transform_from_signature`) restarts the dither
-// recurrence from its closed form at every 64-dimension block boundary:
+// The reference (`seed_weyl_transform_from_signature`) restarts the dither from
+// its closed form at every 64-dimension block boundary:
 //
 //   dither[i][z0] = sin/cos(charge[i]*(z0+1)*12.9898 + prime_phase[i])
 //   dither[i][z+1] = rotate(dither[i][z]) by (sin, cos)(charge[i]*12.9898)
 //
-// The rotation only exists to bound floating-point drift; the value it converges
-// to is the closed form sin/cos(charge[i]*(z+1)*12.9898 + prime_phase[i]). A GPU
-// has no f64, and that argument reaches ~26,000 rad at dim 2048, where one f32
-// ulp is 2e-3 rad: computing it directly in f32 would put 2e-4 of noise into the
-// phase. The kernel therefore evaluates the same closed form with a double-float
-// (hi + lo, two f32) argument and a mod-pi/2 reduction, so the block-start value
-// agrees with the f64 reference to ~1e-8 rad while costing a fixed handful of
-// instructions instead of up to 63 dependent rotations per lane.
+// One lane owns one prime and walks that recurrence exactly, writing the 64
+// sines of the block into workgroup memory; every lane then reads the dither of
+// its own dimension out of that table. The alternative - each lane running the
+// recurrence for all 64 primes itself - repeats the same 63 dependent rotations
+// 64 times per lane and measured 8x slower.
 //
-// theta[i]*zeta_basis[z] is far worse: theta reaches ~450 rad and a zeta zero
-// ~1,400, so the product reaches ~6e5 rad, where the f32 ulp is 0.06 rad and the
-// f32 rounding of the two factors alone is 0.04 rad. No amount of in-kernel
-// arithmetic recovers that, so the host precomputes the product once, reduces it
-// mod 2*pi in f64 and uploads it as `phase_base[i*dim + z]` (the same arithmetic
-// the reference does every token, hoisted out of the loop because both factors
-// are constants). The kernel adds the two small remaining terms to it.
+// # Two-float arithmetic
 //
-// Shape, from the measured probe: one 64-thread workgroup per 64-dimension block
-// (one dimension per lane), reductions inside one wave (64 lanes, never wider:
-// wider workgroup reductions return wrong values on driver 30.0.15021), the grid
-// in the uniform with at most 8192 workgroups, no f16, 1.5 KB of workgroup
-// memory. The two global normalisations run as a 64-lane partial-sum reduction
-// over the per-workgroup sums, so every output value is produced by one lane with
-// a fixed loop order and two runs of the same input are bit-identical.
+// The reference is f64; the card has f32 only, and two terms live where that
+// matters:
+//
+// * `theta[i]*zeta_basis[z]` reaches ~6e5 rad (theta ~450, a zeta zero ~1,400).
+//   One f32 ulp there is 0.06 rad, and rounding the two *factors* alone costs
+//   0.04 rad, so this product is precomputed once on the host in f64, reduced
+//   modulo 2*pi and uploaded as a table: both factors are constants, so this is
+//   the same arithmetic the reference does per token, hoisted out of the loop.
+// * The dither argument `charge*(z+1)*12.9898 + prime_phase` reaches ~26,000 rad
+//   and depends on the signature, so it cannot be precomputed. The block-start
+//   value is evaluated as a double-float (two f32, ~48 significant bits) and
+//   reduced modulo pi/2 before the polynomial; the 63 rotations after it are f32
+//   exactly as the reference's recurrence is, one rounding step at a time.
+// * `sin`/`cos` are a quadrant reduction plus degree-9/10 polynomials, not the
+//   hardware transcendentals, whose absolute accuracy is only specified to
+//   2^-11 on some drivers. Measured ~2.5e-7 absolute on the reduced range.
+//
+// `two_prod` does NOT use `fma`: on driver 30.0.15021 a WGSL `fma` is lowered to
+// a plain multiply plus add (measured: fma(1+2^-23, 1-2^-23, -1) returns 0, and
+// fma(kf, f32(pi/2), -kf*f32(pi/2)) returns 0), so a fused multiply-add would
+// silently collapse every two-float pair to its high half - that mistake cost a
+// factor of 50 in accuracy before it was found. Dekker's product with an exact
+// 12-bit split needs no fused op at all.
+//
+// # Shape
+//
+// One 64-thread workgroup per 64-dimension block, one dimension per lane. Every
+// global quantity (the two normalisations, padic_base) is a fixed-order 64-lane
+// tree reduction: wider workgroup reductions return wrong values on driver
+// 30.0.15021 (see the crate docs), so the reduction width is a correctness
+// requirement. The grid travels in the uniform and stays at or below 8192
+// workgroups. No f16; 17 KB of workgroup memory (the 16 KB dither table plus
+// 0.5 KB of reductions).
 
 // ---------------------------------------------------------------------------
-// uniform blocks (one per entry point; a pipeline layout only binds its own)
+// uniform blocks (one per entry point family; a pipeline binds only its own)
 // ---------------------------------------------------------------------------
 
 struct AmplParams {
     dim: u32,      // complex elements
     n: u32,        // seed primes
-    en_off: u32,   // float offset of energy[n]     in `constants`
+    en_off: u32,   // float offset of energy[n]      in `constants`
     pp_off: u32,   // float offset of prime_phase[n]
     base_off: u32, // float offset of phase_base[n*dim]
     grid: u32,     // workgroups in this dispatch
@@ -54,22 +71,15 @@ struct AmplParams {
     pad1: u32,
 };
 
-struct ReduceParams {
-    blocks: u32,      // partial sums to reduce
-    dst: u32,         // scalar slot: 0 = norm1, 1 = norm2
+struct FinalizeParams {
+    dim: u32,
+    blocks: u32,      // per-workgroup partial sums to reduce
     n: u32,           // seed primes
     en_off: u32,      // energy[n]
     plog_off: u32,    // padic_log[n]
     pval_off: u32,    // prime % 997 + 2, as f32
     scalars_off: u32, // float offset of the scalar area inside `aux`
-    pad0: u32,
-};
-
-struct ScaleParams {
-    dim: u32,
-    inv_index: u32,   // scalar slot holding the squared norm to normalise by
-    scalars_off: u32,
-    pad0: u32,
+    dst: u32,         // scalar slot: 0 = norm of the first pass, 1 = after DI
 };
 
 struct DiParams {
@@ -94,24 +104,21 @@ struct DiParams {
 // Per-token signature, `n` floats.
 @group(0) @binding(1) var<storage, read> signature: array<f32>;
 
-// Unnormalised amplitudes (interleaved re, im) and the dimensional-interference
-// output. Only one of them is written per run and only one is scaled into `out`.
+// Unnormalised amplitudes (interleaved re, im; `2*dim` floats), and the
+// dimensional-interference output. One of them is written per run.
 @group(0) @binding(2) var<storage, read_write> buf_a: array<f32>;
 @group(0) @binding(3) var<storage, read_write> buf_b: array<f32>;
 
-// [0..grid) per-workgroup partial sums, then the four scalars:
-// [scalars_off + 0] = sum |ampl|^2, +1 = sum |di|^2, +2 = padic_base, +3 spare.
+// [0..grid) per-workgroup partial sums, then the scalars:
+// [scalars_off + 0] = sum |ampl|^2, +1 = sum |di|^2, +2 = padic_base.
 @group(0) @binding(4) var<storage, read_write> aux: array<f32>;
 
 // [0..2*dim) normalised amplitudes, [2*dim..3*dim) normalised p-adic seed.
 @group(0) @binding(5) var<storage, read_write> out: array<f32>;
 
-// One uniform per entry point: a bind group layout only carries the one its
-// pipeline uses, so the module holds four declarations.
 @group(0) @binding(6) var<uniform> ampl_p: AmplParams;
-@group(0) @binding(7) var<uniform> red_p: ReduceParams;
-@group(0) @binding(8) var<uniform> scale_p: ScaleParams;
-@group(0) @binding(9) var<uniform> di_p: DiParams;
+@group(0) @binding(7) var<uniform> fin_p: FinalizeParams;
+@group(0) @binding(8) var<uniform> di_p: DiParams;
 
 // ---------------------------------------------------------------------------
 // workgroup memory
@@ -119,14 +126,21 @@ struct DiParams {
 
 var<workgroup> red: array<f32, 64>;
 var<workgroup> w_weight: array<f32, 64>;
-var<workgroup> w_step_sin: array<f32, 64>;
-var<workgroup> w_step_cos: array<f32, 64>;
-var<workgroup> w_start_sin: array<f32, 64>;
-var<workgroup> w_start_cos: array<f32, 64>;
+var<workgroup> w_charge: array<f32, 64>;
+// dither[i * 64 + lane]: the 64 sines of the block, one row per prime. Rows are
+// contiguous per dimension, so the read below is one coalesced 256 B line per
+// prime and per workgroup.
+var<workgroup> w_dither: array<f32, 4096>;
 
 // ---------------------------------------------------------------------------
 // double-float helpers: a value is (hi, lo) with hi + lo the exact sum
 // ---------------------------------------------------------------------------
+
+fn split_bits(a: f32) -> vec2<f32> {
+    // Top 12 significand bits, exactly; the remainder is exact too.
+    let hi = bitcast<f32>(bitcast<u32>(a) & 0xfffff000u);
+    return vec2<f32>(hi, a - hi);
+}
 
 fn two_sum(a: f32, b: f32) -> vec2<f32> {
     let s = a + b;
@@ -143,52 +157,42 @@ fn quick_two_sum(a: f32, b: f32) -> vec2<f32> {
 }
 
 fn two_prod(a: f32, b: f32) -> vec2<f32> {
-    // `fma` is a fused multiply-add on this backend, so the residual is exact.
     let p = a * b;
-    let e = fma(a, b, -p);
+    let sa = split_bits(a);
+    let sb = split_bits(b);
+    // Each partial product is exact (12 + 12 bits), so the sum is the exact
+    // residual of `a * b` up to a few ulps of its own magnitude.
+    let e = ((sa.x * sb.x - p) + sa.x * sb.y + sa.y * sb.x) + sa.y * sb.y;
     return vec2<f32>(p, e);
 }
 
-// Exact product of a double-float and an f32, one rounding of the small part.
-fn df_mul_f(a: vec2<f32>, b: f32) -> vec2<f32> {
-    let p = two_prod(a.x, b);
-    let lo = p.y + a.y * b;
-    return quick_two_sum(p.x, lo);
-}
-
 // ---------------------------------------------------------------------------
-// sin/cos: quadrant reduction plus minimax-quality polynomials
+// sin/cos: quadrant reduction plus polynomials
 // ---------------------------------------------------------------------------
-//
-// The hardware sin/cos is only specified to 2^-11 absolute on some drivers, and
-// the crate's contract is "same value as the f64 reference to ~1e-6", so the
-// kernel carries its own kernels of ~2e-7 absolute error on the reduced range.
 
 const HALF_PI_HI: f32 = 1.5707963705062866; // f32(pi/2)
 const HALF_PI_LO: f32 = -4.371138828673793e-8; // pi/2 - f64(HALF_PI_HI)
 const INV_HALF_PI: f32 = 0.6366197466850281; // f32(2/pi)
 
-fn sin_taylor(x: f32) -> f32 {
-    // |x| <= pi/4: x - x^3/6 + ... + x^11/11!, truncation < 1e-11.
+fn sin_poly(x: f32) -> f32 {
+    // |x| <= pi/4: x - x^3/6 + ... + x^9/9!, truncation < 2e-9.
     let u = x * x;
-    var s = -2.5052108e-8;
-    s = fma(s, u, 2.7557319e-6);
-    s = fma(s, u, -1.9841270e-4);
-    s = fma(s, u, 8.3333338e-3);
-    s = fma(s, u, -1.6666667e-1);
-    return x * fma(s, u, 1.0);
+    var s = 2.7557319e-6;
+    s = s * u - 1.9841270e-4;
+    s = s * u + 8.3333338e-3;
+    s = s * u - 1.6666667e-1;
+    return x * (s * u + 1.0);
 }
 
-fn cos_taylor(x: f32) -> f32 {
-    // |x| <= pi/4: 1 - x^2/2 + ... + x^12/12!, truncation < 1e-12.
+fn cos_poly(x: f32) -> f32 {
+    // |x| <= pi/4: 1 - x^2/2 + ... + x^10/10!, truncation < 2e-10.
     let u = x * x;
-    var c = 2.0876756e-9;
-    c = fma(c, u, -2.7557320e-7);
-    c = fma(c, u, 2.4801588e-5);
-    c = fma(c, u, -1.3888889e-3);
-    c = fma(c, u, 4.1666668e-2);
-    c = fma(c, u, -0.5);
-    return fma(c, u, 1.0);
+    var c = -2.7557320e-7;
+    c = c * u + 2.4801588e-5;
+    c = c * u - 1.3888889e-3;
+    c = c * u + 4.1666668e-2;
+    c = c * u - 0.5;
+    return c * u + 1.0;
 }
 
 // `sc` is (sin r, cos r) for an angle r in [-pi/4, pi/4] that is q quadrants
@@ -207,24 +211,25 @@ fn apply_quadrant(q: i32, sc: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(s, c);
 }
 
-// sin/cos of a plain f32, for angles already small (|x| <~ 4).
-fn sincos_reduced(x: f32) -> vec2<f32> {
+// sin/cos of a plain f32 phase (|x| <~ 5.5 here, so kf <= 4 and `kf * HALF_PI_HI`
+// is exact: multiplying a 24-bit number by 1..4 adds no significand bits).
+fn sincos_phase(x: f32) -> vec2<f32> {
     let kf = round(x * INV_HALF_PI);
-    let r = fma(-kf, HALF_PI_HI, x) - kf * HALF_PI_LO;
-    return apply_quadrant(i32(kf) & 3, vec2<f32>(sin_taylor(r), cos_taylor(r)));
+    let r = (x - kf * HALF_PI_HI) - kf * HALF_PI_LO;
+    return apply_quadrant(i32(kf) & 3, vec2<f32>(sin_poly(r), cos_poly(r)));
 }
 
-// sin/cos of the double-float (hi + lo), for large arguments.
+// sin/cos of the double-float (hi + lo), for the large dither argument.
 fn sincos_df(hi: f32, lo: f32) -> vec2<f32> {
     let kf = round(hi * INV_HALF_PI);
     let p = two_prod(kf, HALF_PI_HI);
     let plo = p.y + kf * HALF_PI_LO;
     let r = (hi - p.x) + (lo - plo);
-    return apply_quadrant(i32(kf) & 3, vec2<f32>(sin_taylor(r), cos_taylor(r)));
+    return apply_quadrant(i32(kf) & 3, vec2<f32>(sin_poly(r), cos_poly(r)));
 }
 
 // ---------------------------------------------------------------------------
-// dither phase: charge * (z+1) * 12.9898 + prime_phase, as a double-float
+// dither phase of one (prime, dimension): charge*(z+1)*12.9898 + prime_phase
 // ---------------------------------------------------------------------------
 
 const C_HI: f32 = 12.989800453186035; // f32(12.9898)
@@ -305,27 +310,32 @@ fn weyl_ampl(
     let n = ampl_p.n;
     let bstart = wid.x * 64u;
 
-    // Per-prime values, one prime per lane: weight, step rotation, and the
-    // block-start dither (shared by all 64 dimensions of the block).
+    // One lane per prime: weight and the whole block's dither recurrence.
     if (lane < n) {
         let charge = signature[lane];
+        w_charge[lane] = charge;
         let act = clamp(0.45 + 0.35 * abs(charge), 0.0, 1.0);
         w_weight[lane] = act * constants[ampl_p.en_off + lane];
 
         let q = two_prod(charge, C_HI);
         let qlo = q.y + charge * C_LO;
-        let step = sincos_df(q.x, qlo);
-        w_step_sin[lane] = step.x;
-        w_step_cos[lane] = step.y;
-
-        let start_phase = dither_phase(
+        let step = sincos_df(q.x, qlo); // (sin, cos)(charge*12.9898)
+        let ph = dither_phase(
             charge,
             f32(bstart) + 1.0,
             constants[ampl_p.pp_off + lane],
         );
-        let start = sincos_df(start_phase.x, start_phase.y);
-        w_start_sin[lane] = start.x;
-        w_start_cos[lane] = start.y;
+        let start = sincos_df(ph.x, ph.y);
+        var d_sin = start.x;
+        var d_cos = start.y;
+        let row = lane * 64u;
+        for (var t: u32 = 0u; t < 64u; t = t + 1u) {
+            w_dither[row + t] = d_sin;
+            let next_sin = d_sin * step.y + d_cos * step.x;
+            let next_cos = d_cos * step.y - d_sin * step.x;
+            d_sin = next_sin;
+            d_cos = next_cos;
+        }
     }
     workgroupBarrier();
 
@@ -335,23 +345,10 @@ fn weyl_ampl(
         var acc_re = 0.0;
         var acc_im = 0.0;
         for (var i: u32 = 0u; i < n; i = i + 1u) {
-            let charge = signature[i];
-            let step_sin = w_step_sin[i];
-            let step_cos = w_step_cos[i];
-            var d_sin = w_start_sin[i];
-            var d_cos = w_start_cos[i];
-            // Restart from the closed form at the block boundary, advance by the
-            // rotation exactly as the reference does.
-            for (var k: u32 = 0u; k < lane; k = k + 1u) {
-                let next_sin = d_sin * step_cos + d_cos * step_sin;
-                let next_cos = d_cos * step_cos - d_sin * step_sin;
-                d_sin = next_sin;
-                d_cos = next_cos;
-            }
             let phase = constants[ampl_p.base_off + i * ampl_p.dim + z]
-                + charge * 0.5
-                + 0.03 * d_sin;
-            let sc = sincos_reduced(phase);
+                + w_charge[i] * 0.5
+                + 0.03 * w_dither[i * 64u + lane];
+            let sc = sincos_phase(phase);
             acc_re = acc_re + w_weight[i] * sc.y; // cos
             acc_im = acc_im + w_weight[i] * sc.x; // sin
         }
@@ -367,92 +364,89 @@ fn weyl_ampl(
 }
 
 // ---------------------------------------------------------------------------
-// 2. reduction: padic_base and the global squared norm, both in one workgroup
+// 2. padic_base and the global squared norm, in one workgroup
 // ---------------------------------------------------------------------------
 
-@compute @workgroup_size(64)
-fn weyl_reduce(@builtin(local_invocation_id) lid: vec3<u32>) {
-    let lane = lid.x;
-    let n = red_p.n;
-
-    // padic_base = sum_i act * energy * padic_norm(...)
+fn padic_base_of(lane: u32) -> f32 {
     var term = 0.0;
-    if (lane < n) {
+    if (lane < fin_p.n) {
         let charge = signature[lane];
         let act = clamp(0.45 + 0.35 * abs(charge), 0.0, 1.0);
-        let en = constants[red_p.en_off + lane];
-        let coord = constants[red_p.plog_off + lane] * (1.0 + charge);
-        term = act * en * padic_norm(coord, constants[red_p.pval_off + lane]);
+        let coordinate = constants[fin_p.plog_off + lane] * (1.0 + charge);
+        term = act * constants[fin_p.en_off + lane]
+            * padic_norm(coordinate, constants[fin_p.pval_off + lane]);
     }
-    let padic_base = reduce64(lane, term);
-    if (lane == 0u) {
-        aux[red_p.scalars_off + 2u] = padic_base;
-    }
+    return reduce64(lane, term);
+}
 
-    // sum of the per-workgroup squared norms
+fn partial_sum_of(lane: u32) -> f32 {
     var partial = 0.0;
-    for (var i: u32 = lane; i < red_p.blocks; i = i + 64u) {
+    for (var i: u32 = lane; i < fin_p.blocks; i = i + 64u) {
         partial = partial + aux[i];
     }
-    let norm2 = reduce64(lane, partial);
+    return reduce64(lane, partial);
+}
+
+/// `sign(padic_base)/sqrt(dim)`, or zero below the reference's 1e-30 floor.
+fn padic_value(padic_base: f32, dim: u32) -> f32 {
+    if (abs(padic_base) > 1.0e-30) {
+        return sign(padic_base) * inverseSqrt(f32(dim));
+    }
+    return 0.0;
+}
+
+@compute @workgroup_size(64)
+fn weyl_reduce_norm(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let lane = lid.x;
+    let padic_base = padic_base_of(lane);
     if (lane == 0u) {
-        aux[red_p.scalars_off + red_p.dst] = norm2;
+        aux[fin_p.scalars_off + 2u] = padic_base;
+    }
+    let norm2 = partial_sum_of(lane);
+    if (lane == 0u) {
+        aux[fin_p.scalars_off + fin_p.dst] = norm2;
     }
 }
 
 // ---------------------------------------------------------------------------
-// 3. scaling into the output. Two entry points so the source buffer is a
-//    static binding: buf_a without dimensional interference, buf_b with it.
+// 3. finishing: reduce the squared norm, normalise the amplitudes and write the
+//    p-adic seed. One workgroup walks the whole vector, so the two global sums
+//    and the scaling cost a single dispatch. Two entry points pick the source
+//    buffer: worse than doubling the copy for a `bool` uniform.
 // ---------------------------------------------------------------------------
 
-fn write_scaled(z: u32, re: f32, im: f32) {
-    let nrm2 = aux[scale_p.scalars_off + scale_p.inv_index];
-    var inv = 1.0;
-    if (nrm2 > 1.0e-30) {
-        inv = inverseSqrt(nrm2);
-    }
+fn write_scaled(z: u32, re: f32, im: f32, inv: f32, padic: f32) {
     out[2u * z] = re * inv;
     out[2u * z + 1u] = im * inv;
+    out[2u * fin_p.dim + z] = padic;
+}
 
-    // The p-adic vector is the constant `padic_base` renormalised: the norm is
-    // |padic_base| * sqrt(dim), so every element is sign(padic_base)/sqrt(dim).
-    // Zero when the reference's 1e-30 floor keeps the vector untouched.
-    let pb = aux[scale_p.scalars_off + 2u];
-    var pv = 0.0;
-    if (abs(pb) > 1.0e-30) {
-        pv = sign(pb) * inverseSqrt(f32(scale_p.dim));
+fn norm_inverse(norm2: f32) -> f32 {
+    if (norm2 > 1.0e-30) {
+        return inverseSqrt(norm2);
     }
-    out[2u * scale_p.dim + z] = pv;
+    return 1.0;
 }
 
 @compute @workgroup_size(64)
-fn weyl_scale_plain(
-    @builtin(workgroup_id) wid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-) {
-    let z = wid.x * 64u + lid.x;
-    if (z < scale_p.dim) {
-        write_scaled(z, buf_a[2u * z], buf_a[2u * z + 1u]);
-    }
-}
-
-@compute @workgroup_size(64)
-fn weyl_scale_di(
-    @builtin(workgroup_id) wid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-) {
-    let z = wid.x * 64u + lid.x;
-    if (z < scale_p.dim) {
-        write_scaled(z, buf_b[2u * z], buf_b[2u * z + 1u]);
+fn weyl_finish_plain(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let lane = lid.x;
+    let padic_base = padic_base_of(lane);
+    let norm2 = partial_sum_of(lane);
+    let inv = norm_inverse(norm2);
+    let padic = padic_value(padic_base, fin_p.dim);
+    for (var z: u32 = lane; z < fin_p.dim; z = z + 64u) {
+        write_scaled(z, buf_a[2u * z], buf_a[2u * z + 1u], inv, padic);
     }
 }
 
 // ---------------------------------------------------------------------------
-// 4. dimensional interference: fold shifted copies of the normalised amplitude
-//    back into it, gated by the signature charge, then renormalise.
+// 3b. dimensional interference: fold shifted copies of the normalised amplitude
+//     back into it, gated by the signature charge. Runs across the dimension
+//     grid; `weyl_finish_di` then renormalises and writes the output.
 //
-//    fold[z] = sqrt(dim) * (src[ia]*conj(src[ib]) + 0.5*src[z]*conj(src[ic]))
-//    out[z]  = src[z] + strength*gate*phase_gate*fold[z]
+//     fold[z] = sqrt(dim) * (src[ia]*conj(src[ib]) + 0.5*src[z]*conj(src[ic]))
+//     out[z]  = src[z] + strength*gate*phase_gate*fold[z]
 // ---------------------------------------------------------------------------
 
 @compute @workgroup_size(64)
@@ -465,11 +459,8 @@ fn weyl_interference(
     var part = 0.0;
     if (z < di_p.dim) {
         let count = di_p.dim;
-        let nrm1 = aux[di_p.scalars_off];
-        var inv = 1.0;
-        if (nrm1 > 1.0e-30) {
-            inv = inverseSqrt(nrm1);
-        }
+        // norm1 was published by `weyl_reduce_norm`.
+        let inv = norm_inverse(aux[di_p.scalars_off]);
 
         let ia = (z + di_p.shift_a) % count;
         let ib = (z * di_p.stride + di_p.shift_b) % count;
@@ -511,5 +502,18 @@ fn weyl_interference(
     let total = reduce64(lane, part);
     if (lane == 0u) {
         aux[wid.x] = total;
+    }
+}
+
+// 3c. renormalise the folded amplitudes and write the output.
+@compute @workgroup_size(64)
+fn weyl_finish_di(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let lane = lid.x;
+    let norm2 = partial_sum_of(lane);
+    let inv = norm_inverse(norm2);
+    // padic_base was published by `weyl_reduce_norm`.
+    let padic = padic_value(aux[fin_p.scalars_off + 2u], fin_p.dim);
+    for (var z: u32 = lane; z < fin_p.dim; z = z + 64u) {
+        write_scaled(z, buf_b[2u * z], buf_b[2u * z + 1u], inv, padic);
     }
 }

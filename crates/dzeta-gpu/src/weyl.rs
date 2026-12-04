@@ -4,15 +4,16 @@
 //! `seed_weyl_transform_from_signature` into an amplitude vector (`dim`
 //! complex) and a p-adic seed vector (`dim` real). At `dim = 2048` that step
 //! costs 1.5-2.0 ms on the CPU, which is a large slice of a token's forward
-//! pass; the work is `dim * n` independent phase sums plus one recurrence, so it
-//! maps onto the card cleanly:
+//! pass; the work is `dim * n` independent phase sums plus one dither
+//! recurrence, so it maps onto the card cleanly:
 //!
 //! ```text
 //! act[i]     = clamp(0.45 + 0.35*|charge[i]|, 0, 1)
 //! weight[i]  = act[i] * energy[i]
 //! padic_base = sum_i act[i] * energy[i]
 //!                * padic_norm(padic_log[i]*(1+charge[i]), prime[i]%997+2)
-//! dither[i][z] = sin/cos(charge[i]*(z+1)*12.9898 + prime_phase[i])
+//! dither[i][z0] = sin/cos(charge[i]*(z0+1)*12.9898 + prime_phase[i])
+//! dither[i][z+1] = rotate(dither[i][z]) by (sin, cos)(charge[i]*12.9898)
 //! ampl[z]    = sum_i weight[i] * exp(i*(theta[i]*zeta_basis[z]
 //!                                     + charge[i]/2 + 0.03*dither[i][z]))
 //! ampl      /= |ampl|,  padic[j] = padic_base / (|padic_base|*sqrt(dim))
@@ -36,8 +37,8 @@
 //!
 //! # Why the kernel carries two-float arithmetic
 //!
-//! The reference is `f64`; the card has `f32` only. Two terms of the transform
-//! live in a magnitude range where that difference matters, and both are handled
+//! The reference is `f64`; the card has `f32` only. Two terms live in a
+//! magnitude range where that difference matters, and both are handled
 //! explicitly rather than left to chance:
 //!
 //! * `theta[i]*zeta_basis[z]` reaches ~6e5 rad (theta ~450 rad, a zeta zero
@@ -48,28 +49,31 @@
 //!   hoisted out of the loop.
 //! * The dither argument `charge*(z+1)*12.9898 + prime_phase` reaches ~26,000 rad.
 //!   It depends on the signature, so it cannot be precomputed; the kernel
-//!   evaluates it as a double-float (two `f32`, ~48 significant bits) and reduces
-//!   it modulo `pi/2` before the polynomial. That is the closed form the
-//!   reference's 64-dimension recurrence restarts from, so the result agrees with
-//!   the `f64` recurrence to ~1e-8 rad without up to 63 dependent rotations per
-//!   lane.
-//! * `sin`/`cos` are evaluated by a quadrant reduction plus degree-11/12
-//!   polynomials (`fma`-based), not the hardware transcendentals, whose accuracy
-//!   is only specified to `2^-11` absolute on some drivers.
+//!   evaluates the block-start value as a double-float (two `f32`, ~48 significant
+//!   bits) and reduces it modulo `pi/2` before the polynomial, then walks the
+//!   reference's 63-step rotation in `f32`.
+//! * `sin`/`cos` are evaluated by a quadrant reduction plus degree-9/10
+//!   polynomials, not the hardware transcendentals, whose accuracy is only
+//!   specified to `2^-11` absolute on some drivers.
+//!
+//! `fma` is deliberately not used anywhere: on driver 30.0.15021 a WGSL `fma` is
+//! lowered to a plain multiply plus add (measured), which silently collapses every
+//! two-float pair to its high half. `two_prod` therefore uses Dekker's split.
 //!
 //! # Shape
 //!
-//! One 64-thread workgroup per 64-dimension block, one dimension per lane. Every
-//! global quantity (the two normalisations, `padic_base`) is a fixed-order
-//! 64-lane tree reduction: wider workgroup reductions return wrong values on
-//! driver 30.0.15021 (see [`crate`]), so the reduction width is a correctness
-//! requirement, not a tuning knob. The grid travels in the uniform and stays at
-//! or below [`crate::MAX_GRID`]. No `f16`, 1.5 KB of workgroup memory, at most
-//! four storage buffers per pipeline.
+//! One 64-thread workgroup per 64-dimension block, one dimension per lane, and
+//! one lane per prime to walk that prime's dither recurrence into a 16 KB
+//! workgroup table. Every global quantity (the two normalisations, `padic_base`)
+//! is a fixed-order 64-lane tree reduction: wider workgroup reductions return
+//! wrong values on driver 30.0.15021 (see [`crate`]), so the reduction width is a
+//! correctness requirement, not a tuning knob. The grid travels in the uniform
+//! and stays at or below [`crate::MAX_GRID`]. No `f16`, at most five storage
+//! buffers per pipeline.
 //!
 //! Buffers are allocated once in [`GpuWeyl::new`]; a `run` writes `n` floats of
-//! signature, dispatches 3 (DI off) or 5 (DI on) workgroup grids in one command
-//! encoder, and reads `3*dim` floats back through one staging buffer.
+//! signature, dispatches 2 grids (DI off) or 4 (DI on) in one command encoder,
+//! and reads `3*dim` floats back through one staging buffer.
 
 use crate::{
     expect_len, open_device, pick_adapter, storage_entry, storage_entry_rw, uniform_entry, GpuError,
@@ -90,16 +94,16 @@ const _: () = assert!(
     "weyl.wgsl hardcodes @workgroup_size(64) and 64-lane workgroup arrays"
 );
 
-/// Workgroup memory the shader declares: 64 f32 for the tree plus five per-prime
-/// tables of 64 f32.
-const WORKGROUP_BYTES: u32 = 6 * 4 * WORKGROUP;
+/// Workgroup memory the shader declares: the 64x64 dither table plus the tree
+/// and the two per-prime vectors.
+const WORKGROUP_BYTES: u32 = (64 * 64 + 64 * 3) * 4;
 
 /// Per-prime constants and the precomputed phase table.
 ///
 /// `primes`, `theta`, `energy`, `padic_log` and `prime_phase` hold one entry per
 /// seed prime (`n`, at most [`MAX_PRIMES`]); `zeta_basis` holds one entry per
 /// dimension. Everything is `f32`: the kernel is `f32`, and `new` folds
-/// `theta * zeta_basis` into a `f64`-reduced table before rounding exactly once.
+/// `theta * zeta_basis` into an `f64`-reduced table before rounding exactly once.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WeylConstants {
     /// Seed primes, `n` entries.
@@ -139,28 +143,18 @@ struct AmplParams {
     pad1: u32,
 }
 
-/// Uniform block of `weyl_reduce`.
+/// Uniform block of the reduction and finishing entry points.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct ReduceParams {
+struct FinalizeParams {
+    dim: u32,
     blocks: u32,
-    dst: u32,
     n: u32,
     en_off: u32,
     plog_off: u32,
     pval_off: u32,
     scalars_off: u32,
-    pad0: u32,
-}
-
-/// Uniform block of `weyl_scale_plain` / `weyl_scale_di`.
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct ScaleParams {
-    dim: u32,
-    inv_index: u32,
-    scalars_off: u32,
-    pad0: u32,
+    dst: u32,
 }
 
 /// Uniform block of `weyl_interference`.
@@ -235,15 +229,14 @@ pub struct GpuWeyl {
     out_scratch: Vec<f32>,
     di_uniform: wgpu::Buffer,
     ampl_bg: wgpu::BindGroup,
-    reduce_a_bg: wgpu::BindGroup,
-    reduce_b_bg: wgpu::BindGroup,
-    scale_plain_bg: wgpu::BindGroup,
-    scale_di_bg: wgpu::BindGroup,
+    reduce_bg: wgpu::BindGroup,
+    finish_plain_bg: wgpu::BindGroup,
+    finish_di_bg: wgpu::BindGroup,
     di_bg: wgpu::BindGroup,
     ampl_pipeline: wgpu::ComputePipeline,
     reduce_pipeline: wgpu::ComputePipeline,
-    scale_plain_pipeline: wgpu::ComputePipeline,
-    scale_di_pipeline: wgpu::ComputePipeline,
+    finish_plain_pipeline: wgpu::ComputePipeline,
+    finish_di_pipeline: wgpu::ComputePipeline,
     di_pipeline: wgpu::ComputePipeline,
 }
 
@@ -263,9 +256,7 @@ impl GpuWeyl {
         let n = constants.primes.len();
         if n == 0 || n > MAX_PRIMES {
             return Err(GpuError::Unsupported {
-                detail: format!(
-                    "the kernel holds 1..={MAX_PRIMES} seed primes, got {n}"
-                ),
+                detail: format!("the kernel holds 1..={MAX_PRIMES} seed primes, got {n}"),
             });
         }
         expect_len("theta", constants.theta.len(), n)?;
@@ -322,7 +313,7 @@ impl GpuWeyl {
         let signature_bytes = n as u64 * 4;
         let complex_bytes = 2 * dim as u64 * 4;
         let out_bytes = 3 * dim as u64 * 4;
-        let aux_bytes = (grid as u64 + 4) * 4;
+        let aux_bytes = (grid as u64 + 3) * 4;
         let cap = limits
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
@@ -355,8 +346,7 @@ impl GpuWeyl {
         packed[offsets.padic_log as usize..offsets.padic_log as usize + n]
             .copy_from_slice(&constants.padic_log);
         for i in 0..n {
-            packed[offsets.prime_value as usize + i] =
-                (constants.primes[i] % 997 + 2) as f32;
+            packed[offsets.prime_value as usize + i] = (constants.primes[i] % 997 + 2) as f32;
         }
         let two_pi = std::f64::consts::TAU;
         let base = offsets.phase_base as usize;
@@ -408,7 +398,7 @@ impl GpuWeyl {
         let aux = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("dzeta-weyl partial sums"),
             size: aux_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
         let out = device.create_buffer(&wgpu::BufferDescriptor {
@@ -434,10 +424,14 @@ impl GpuWeyl {
             })
         };
         let ampl_u = uniform("dzeta-weyl ampl params", std::mem::size_of::<AmplParams>());
-        let reduce_a_u = uniform("dzeta-weyl reduce-a params", std::mem::size_of::<ReduceParams>());
-        let reduce_b_u = uniform("dzeta-weyl reduce-b params", std::mem::size_of::<ReduceParams>());
-        let scale_plain_u = uniform("dzeta-weyl scale params", std::mem::size_of::<ScaleParams>());
-        let scale_di_u = uniform("dzeta-weyl scale-di params", std::mem::size_of::<ScaleParams>());
+        let plain_u = uniform(
+            "dzeta-weyl finish params",
+            std::mem::size_of::<FinalizeParams>(),
+        );
+        let di_finish_u = uniform(
+            "dzeta-weyl finish-di params",
+            std::mem::size_of::<FinalizeParams>(),
+        );
         let di_uniform = uniform("dzeta-weyl di params", std::mem::size_of::<DiParams>());
 
         let scalars_off = grid as u32;
@@ -455,38 +449,18 @@ impl GpuWeyl {
                 pad1: 0,
             }),
         );
-        let reduce_params = |dst: u32| ReduceParams {
+        let finalize_params = |dst: u32| FinalizeParams {
+            dim: dim as u32,
             blocks: grid as u32,
-            dst,
             n: n as u32,
             en_off: offsets.energy,
             plog_off: offsets.padic_log,
             pval_off: offsets.prime_value,
             scalars_off,
-            pad0: 0,
+            dst,
         };
-        queue.write_buffer(&reduce_a_u, 0, bytemuck::bytes_of(&reduce_params(0)));
-        queue.write_buffer(&reduce_b_u, 0, bytemuck::bytes_of(&reduce_params(1)));
-        queue.write_buffer(
-            &scale_plain_u,
-            0,
-            bytemuck::bytes_of(&ScaleParams {
-                dim: dim as u32,
-                inv_index: 0,
-                scalars_off,
-                pad0: 0,
-            }),
-        );
-        queue.write_buffer(
-            &scale_di_u,
-            0,
-            bytemuck::bytes_of(&ScaleParams {
-                dim: dim as u32,
-                inv_index: 1,
-                scalars_off,
-                pad0: 0,
-            }),
-        );
+        queue.write_buffer(&plain_u, 0, bytemuck::bytes_of(&finalize_params(0)));
+        queue.write_buffer(&di_finish_u, 0, bytemuck::bytes_of(&finalize_params(1)));
         queue.write_buffer(
             &di_uniform,
             0,
@@ -503,7 +477,7 @@ impl GpuWeyl {
         );
 
         // Bind group layouts: each pipeline gets exactly the bindings its entry
-        // point uses, so no kernel ever sees more than four storage buffers.
+        // point uses, so no kernel ever sees more than five storage buffers.
         let ampl_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("dzeta-weyl ampl bgl"),
             entries: &[
@@ -523,14 +497,24 @@ impl GpuWeyl {
                 uniform_entry(7),
             ],
         });
-        let scale_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("dzeta-weyl scale bgl"),
+        let finish_plain_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("dzeta-weyl finish bgl"),
             entries: &[
+                storage_entry(0),
+                storage_entry(1),
                 storage_entry_rw(2),
+                storage_entry_rw(4),
+                storage_entry_rw(5),
+                uniform_entry(7),
+            ],
+        });
+        let finish_di_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("dzeta-weyl finish-di bgl"),
+            entries: &[
                 storage_entry_rw(3),
                 storage_entry_rw(4),
                 storage_entry_rw(5),
-                uniform_entry(8),
+                uniform_entry(7),
             ],
         });
         let di_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -540,7 +524,7 @@ impl GpuWeyl {
                 storage_entry_rw(2),
                 storage_entry_rw(3),
                 storage_entry_rw(4),
-                uniform_entry(9),
+                uniform_entry(8),
             ],
         });
 
@@ -553,7 +537,8 @@ impl GpuWeyl {
         };
         let ampl_layout = pipeline_layout("dzeta-weyl ampl layout", &ampl_bgl);
         let reduce_layout = pipeline_layout("dzeta-weyl reduce layout", &reduce_bgl);
-        let scale_layout = pipeline_layout("dzeta-weyl scale layout", &scale_bgl);
+        let finish_plain_layout = pipeline_layout("dzeta-weyl finish layout", &finish_plain_bgl);
+        let finish_di_layout = pipeline_layout("dzeta-weyl finish-di layout", &finish_di_bgl);
         let di_layout = pipeline_layout("dzeta-weyl di layout", &di_bgl);
 
         let pipeline = |label: &str, layout: &wgpu::PipelineLayout, entry: &str| {
@@ -567,34 +552,48 @@ impl GpuWeyl {
             })
         };
         let ampl_pipeline = pipeline("dzeta-weyl amplitudes", &ampl_layout, "weyl_ampl");
-        let reduce_pipeline = pipeline("dzeta-weyl reduce", &reduce_layout, "weyl_reduce");
-        let scale_plain_pipeline =
-            pipeline("dzeta-weyl scale", &scale_layout, "weyl_scale_plain");
-        let scale_di_pipeline = pipeline("dzeta-weyl scale di", &scale_layout, "weyl_scale_di");
-        let di_pipeline = pipeline("dzeta-weyl interference", &di_layout, "weyl_interference");
+        let reduce_pipeline = pipeline(
+            "dzeta-weyl reduce",
+            &reduce_layout,
+            "weyl_reduce_norm",
+        );
+        let finish_plain_pipeline = pipeline(
+            "dzeta-weyl finish",
+            &finish_plain_layout,
+            "weyl_finish_plain",
+        );
+        let finish_di_pipeline = pipeline(
+            "dzeta-weyl finish di",
+            &finish_di_layout,
+            "weyl_finish_di",
+        );
+        let di_pipeline = pipeline(
+            "dzeta-weyl interference",
+            &di_layout,
+            "weyl_interference",
+        );
         if let Some(err) = pollster::block_on(error_scope.pop()) {
             return Err(GpuError::Device {
                 stage: "weyl pipeline creation",
-                detail: err.to_string(),
+                detail: format!("{err:?}"),
             });
         }
 
-        let bind_group = |label: &str,
-                          layout: &wgpu::BindGroupLayout,
-                          entries: &[(u32, &wgpu::Buffer)]| {
-            let entries: Vec<wgpu::BindGroupEntry<'_>> = entries
-                .iter()
-                .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                    binding: *binding,
-                    resource: buffer.as_entire_binding(),
+        let bind_group =
+            |label: &str, layout: &wgpu::BindGroupLayout, entries: &[(u32, &wgpu::Buffer)]| {
+                let entries: Vec<wgpu::BindGroupEntry<'_>> = entries
+                    .iter()
+                    .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                        binding: *binding,
+                        resource: buffer.as_entire_binding(),
+                    })
+                    .collect();
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout,
+                    entries: &entries,
                 })
-                .collect();
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout,
-                entries: &entries,
-            })
-        };
+            };
 
         let ampl_bg = bind_group(
             "dzeta-weyl ampl bg",
@@ -607,37 +606,32 @@ impl GpuWeyl {
                 (6, &ampl_u),
             ],
         );
-        let reduce_a_bg = bind_group(
-            "dzeta-weyl reduce-a bg",
+        let reduce_bg = bind_group(
+            "dzeta-weyl reduce bg",
             &reduce_bgl,
-            &[(0, &constants_buffer), (1, &signature), (4, &aux), (7, &reduce_a_u)],
-        );
-        let reduce_b_bg = bind_group(
-            "dzeta-weyl reduce-b bg",
-            &reduce_bgl,
-            &[(0, &constants_buffer), (1, &signature), (4, &aux), (7, &reduce_b_u)],
-        );
-        let scale_plain_bg = bind_group(
-            "dzeta-weyl scale bg",
-            &scale_bgl,
             &[
-                (2, &buf_a),
-                (3, &buf_b),
+                (0, &constants_buffer),
+                (1, &signature),
                 (4, &aux),
-                (5, &out),
-                (8, &scale_plain_u),
+                (7, &plain_u),
             ],
         );
-        let scale_di_bg = bind_group(
-            "dzeta-weyl scale-di bg",
-            &scale_bgl,
+        let finish_plain_bg = bind_group(
+            "dzeta-weyl finish bg",
+            &finish_plain_bgl,
             &[
+                (0, &constants_buffer),
+                (1, &signature),
                 (2, &buf_a),
-                (3, &buf_b),
                 (4, &aux),
                 (5, &out),
-                (8, &scale_di_u),
+                (7, &plain_u),
             ],
+        );
+        let finish_di_bg = bind_group(
+            "dzeta-weyl finish-di bg",
+            &finish_di_bgl,
+            &[(3, &buf_b), (4, &aux), (5, &out), (7, &di_finish_u)],
         );
         let di_bg = bind_group(
             "dzeta-weyl di bg",
@@ -647,7 +641,7 @@ impl GpuWeyl {
                 (2, &buf_a),
                 (3, &buf_b),
                 (4, &aux),
-                (9, &di_uniform),
+                (8, &di_uniform),
             ],
         );
 
@@ -669,15 +663,14 @@ impl GpuWeyl {
             out_scratch: vec![0.0; 3 * dim],
             di_uniform,
             ampl_bg,
-            reduce_a_bg,
-            reduce_b_bg,
-            scale_plain_bg,
-            scale_di_bg,
+            reduce_bg,
+            finish_plain_bg,
+            finish_di_bg,
             di_bg,
             ampl_pipeline,
             reduce_pipeline,
-            scale_plain_pipeline,
-            scale_di_pipeline,
+            finish_plain_pipeline,
+            finish_di_pipeline,
             di_pipeline,
         })
     }
@@ -698,14 +691,13 @@ impl GpuWeyl {
         self.queue
             .write_buffer(&self.signature, 0, bytemuck::cast_slice(signature));
 
-        let di = interference.and_then(|(strength, hash)| {
-            di_params(self.dim, self.n, strength, hash, self.grid)
-        });
+        let di = interference
+            .and_then(|(strength, hash)| di_params(self.dim, self.n, strength, hash, self.grid));
         if let Some(params) = &di {
             self.queue
                 .write_buffer(&self.di_uniform, 0, bytemuck::bytes_of(params));
         }
-        self.last_dispatches = if di.is_some() { 5 } else { 3 };
+        self.last_dispatches = if di.is_some() { 4 } else { 2 };
 
         let mut encoder = self
             .device
@@ -717,34 +709,30 @@ impl GpuWeyl {
                 label: Some("dzeta-weyl"),
                 timestamp_writes: None,
             });
-            // Amplitudes, then the padic_base + |ampl|^2 reduction.
             pass.set_pipeline(&self.ampl_pipeline);
             pass.set_bind_group(0, &self.ampl_bg, &[]);
             pass.dispatch_workgroups(self.grid, 1, 1);
 
-            pass.set_pipeline(&self.reduce_pipeline);
-            pass.set_bind_group(0, &self.reduce_a_bg, &[]);
-            pass.dispatch_workgroups(1, 1, 1);
-
             match &di {
                 Some(_) => {
-                    // Fold, renormalise, scale.
+                    // norm1 + padic_base, fold, then norm2 + scale.
+                    pass.set_pipeline(&self.reduce_pipeline);
+                    pass.set_bind_group(0, &self.reduce_bg, &[]);
+                    pass.dispatch_workgroups(1, 1, 1);
+
                     pass.set_pipeline(&self.di_pipeline);
                     pass.set_bind_group(0, &self.di_bg, &[]);
                     pass.dispatch_workgroups(self.grid, 1, 1);
 
-                    pass.set_pipeline(&self.reduce_pipeline);
-                    pass.set_bind_group(0, &self.reduce_b_bg, &[]);
+                    pass.set_pipeline(&self.finish_di_pipeline);
+                    pass.set_bind_group(0, &self.finish_di_bg, &[]);
                     pass.dispatch_workgroups(1, 1, 1);
-
-                    pass.set_pipeline(&self.scale_di_pipeline);
-                    pass.set_bind_group(0, &self.scale_di_bg, &[]);
-                    pass.dispatch_workgroups(self.grid, 1, 1);
                 }
                 None => {
-                    pass.set_pipeline(&self.scale_plain_pipeline);
-                    pass.set_bind_group(0, &self.scale_plain_bg, &[]);
-                    pass.dispatch_workgroups(self.grid, 1, 1);
+                    // norm1 + padic_base + scale, in one workgroup.
+                    pass.set_pipeline(&self.finish_plain_pipeline);
+                    pass.set_bind_group(0, &self.finish_plain_bg, &[]);
+                    pass.dispatch_workgroups(1, 1, 1);
                 }
             }
         }
@@ -835,7 +823,7 @@ impl GpuWeyl {
         self.grid
     }
 
-    /// Dispatches the last `run` issued: 3 without interference, 5 with it.
+    /// Dispatches the last `run` issued: 2 without interference, 4 with it.
     pub fn dispatch_count(&self) -> usize {
         self.last_dispatches
     }
