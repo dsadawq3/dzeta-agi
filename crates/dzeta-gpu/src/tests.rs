@@ -1881,4 +1881,433 @@ fn weyl_timing_2048() {
     assert!(ms_di < 1.0, "DI-on run took {ms_di:.3} ms");
 }
 
+// ---------------------------------------------------------------------------
+// 9. compensated accumulation: GpuScorer::set_precise
+// ---------------------------------------------------------------------------
+
+/// The seven scalar arrays paired with their references.
+fn seven<'a>(
+    dots: &'a StepDots,
+    want: &'a [Vec<f64>; 7],
+) -> [(&'static str, &'a [f32], &'a [f64]); 7] {
+    [
+        ("dm_abs", &dots.dm_abs, &want[0]),
+        ("padic_dot", &dots.padic_dot, &want[1]),
+        ("raw_fit", &dots.raw_fit, &want[2]),
+        ("bridge_sim", &dots.bridge_sim, &want[3]),
+        ("neg_dot", &dots.neg_dot, &want[4]),
+        ("neg_padic_dot", &dots.neg_padic_dot, &want[5]),
+        ("gpcc_sim", &dots.gpcc_sim, &want[6]),
+    ]
+}
+
+/// `(max relative error, rms relative error, max absolute error, values above
+/// 1e-7)`. The relative numbers only cover values whose |reference| is at least
+/// 1e-3: below that a relative error measures the cancellation, not the kernel.
+fn rel_profile(got: &[f32], want: &[f64]) -> (f64, f64, f64, usize) {
+    assert_eq!(got.len(), want.len(), "length mismatch");
+    let mut max_rel = 0.0f64;
+    let mut max_abs = 0.0f64;
+    let mut sum2 = 0.0f64;
+    let mut n = 0usize;
+    let mut over = 0usize;
+    for (g, w) in got.iter().zip(want.iter()) {
+        let d = (*g as f64 - *w).abs();
+        max_abs = max_abs.max(d);
+        if w.abs() >= 1.0e-3 {
+            let rel = d / w.abs();
+            max_rel = max_rel.max(rel);
+            sum2 += rel * rel;
+            n += 1;
+            if rel > 1.0e-7 {
+                over += 1;
+            }
+        }
+    }
+    let rms = if n > 0 {
+        (sum2 / n as f64).sqrt()
+    } else {
+        0.0
+    };
+    (max_rel, rms, max_abs, over)
+}
+
+/// One table of the seven scalars against the f64 reference.
+fn print_error_table(tag: &str, dots: &StepDots, want: &[Vec<f64>; 7]) {
+    println!("{tag:<22} {:<11} {:>11} {:>11} {:>11} {:>8}", "scalar", "max rel", "rms rel", "max abs", ">1e-7");
+    for (name, got, want) in seven(dots, want) {
+        let (max_rel, rms, max_abs, over) = rel_profile(got, want);
+        println!(
+            "{tag:<22} {name:<11} {max_rel:>11.3e} {rms:>11.3e} {max_abs:>11.3e} {over:>8}"
+        );
+    }
+}
+
+/// Worst relative error over all seven scalars, same population.
+fn worst_rel_all(dots: &StepDots, want: &[Vec<f64>; 7]) -> (f64, usize) {
+    let mut worst = 0.0f64;
+    let mut over = 0usize;
+    for (_name, got, want) in seven(dots, want) {
+        let (max_rel, _rms, _abs, n_over) = rel_profile(got, want);
+        worst = worst.max(max_rel);
+        over += n_over;
+    }
+    (worst, over)
+}
+
+#[test]
+fn precise_matches_reference_tight() {
+    let (count, dim) = (300usize, 2048usize);
+    let fx = Fixture::new(count, dim, 0x5eed_0a11);
+    let st = StepFixture::new(dim, 0x5eed_0b22);
+    let want = reference_all(&fx, &st);
+
+    let Some(mut gpu) = gpu_or_skip(count, dim) else {
+        return;
+    };
+    gpu.upload(&fx.batch()).expect("upload");
+
+    // Default is the kernel as it always was.
+    assert!(!gpu.precise(), "precise mode must be off by default");
+    let approx = gpu.run(&st.input()).expect("approximate run");
+
+    gpu.set_precise(true);
+    assert!(
+        gpu.precise(),
+        "the compensated pipeline is unavailable on this adapter"
+    );
+    let exact = gpu.run(&st.input()).expect("precise run");
+
+    println!(
+        "[precise] {count} candidates x {dim}, all 7 scalars, |ref| >= 1e-3 population:"
+    );
+    print_error_table("[precise] f32", &approx, &want);
+    print_error_table("[precise] compensated", &exact, &want);
+
+    let (approx_worst, approx_over) = worst_rel_all(&approx, &want);
+    let (exact_worst, exact_over) = worst_rel_all(&exact, &want);
+    println!(
+        "[precise] worst rel across all 7 scalars: f32 {approx_worst:.3e} ({approx_over} values \
+         above 1e-7) vs compensated {exact_worst:.3e} ({exact_over} values above 1e-7)"
+    );
+
+    // The tight contract, compensated mode only.
+    for (name, got, want) in seven(&exact, &want) {
+        let (max_rel, _rms, _abs, _over) = rel_profile(got, want);
+        assert!(
+            max_rel <= 1.0e-7,
+            "{name}: compensated max relative error {max_rel:e} is above 1e-7"
+        );
+    }
+    // And a guard against the test silently comparing two identical runs.
+    assert!(
+        approx_worst > exact_worst * 3.0,
+        "compensated mode is not measurably better: f32 {approx_worst:e} vs {exact_worst:e}"
+    );
+}
+
+/// `dm_abs` for one candidate, f64, straight from the formula.
+fn dm_reference(fx: &Fixture, st: &StepFixture, c: usize) -> f64 {
+    let dim = fx.dim;
+    let base = c * dim * 2;
+    let (mut re, mut im) = (0.0f64, 0.0f64);
+    for j in 0..dim {
+        let rr = st.routed_fp[2 * j] as f64;
+        let ri = st.routed_fp[2 * j + 1] as f64;
+        let kr = fx.keys[base + 2 * j] as f64;
+        let ki = fx.keys[base + 2 * j + 1] as f64;
+        re += rr * kr + ri * ki;
+        im += rr * ki - ri * kr;
+    }
+    (re * re + im * im).sqrt()
+}
+
+/// Indices of the 64 largest values, descending.
+fn top64(values: &[f32]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    order.sort_by(|a, b| values[*b].total_cmp(&values[*a]));
+    order.truncate(64);
+    order.sort_unstable();
+    order
+}
+
+fn top64_of(values: &[f64]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    order.sort_by(|a, b| values[*b].total_cmp(&values[*a]));
+    order.truncate(64);
+    order.sort_unstable();
+    order
+}
+
+#[test]
+fn precise_keeps_top64() {
+    // dim 2048 because that is where the f32 path loses the argument, and a
+    // candidate pool 15x the list being compared.
+    let (count, dim, states) = (1000usize, 2048usize, 100usize);
+    let mut fx = Fixture::new(count, dim, 0x7064_0011);
+
+    let Some(mut gpu) = gpu_or_skip(count, dim) else {
+        return;
+    };
+
+    // Part A: independent random candidates. Their dm_abs values are spread over
+    // ~2e-2 with ~2e-5 between neighbours, i.e. four decades wider than either
+    // mode's error, so this part cannot discriminate - it is the baseline.
+    gpu.upload(&fx.batch()).expect("upload");
+    let (exact_full, _exact_overlap, approx_overlap) =
+        top64_sweep(&mut gpu, &fx, dim, states, 0x1000_0000);
+    println!(
+        "[precise] top-64 by dm_abs, {states} random states, independent random candidates \
+         ({count} x {dim}):\n\
+         [precise]   compensated: {exact_full}/{states} states with a 64/64 identical set\n\
+         [precise]   f32        : {approx_overlap} of {} entries right ({:.2}/64 per state)",
+        states * 64,
+        approx_overlap as f64 / states as f64
+    );
+    assert_eq!(exact_full, states, "compensated mode lost a top-64 entry");
+
+    // Part B: the failure mode that matters. Every candidate is the same base
+    // vector plus a 5e-4 relative perturbation, so the whole pool lands in a
+    // ~1e-5 wide band of dm_abs with ~1e-8 between neighbours: above the
+    // compensated error (~1e-9 absolute) and below the f32 error (~1e-7). This
+    // is the near-tie situation the sampler actually hits on a running model.
+    for scale in [5.0e-4f64, 3.0e-4, 1.5e-4] {
+        fx.keys = cluster_keys(count, dim, scale, 0x7064_1000 + (scale * 1e6) as u64);
+        gpu.upload(&fx.batch()).expect("upload");
+        let (exact_full, exact_overlap, approx_overlap) =
+            top64_sweep(&mut gpu, &fx, dim, states, 0x2000_0000 + (scale * 1e6) as u64);
+        println!(
+            "[precise] top-64, candidates clustered to {scale:.0e} relative ({states} states):\n\
+             [precise]   compensated: {exact_overlap} of {} entries right, {exact_full}/{states} \
+             states 64/64\n\
+             [precise]   f32        : {approx_overlap} of {} entries right ({:.2}/64 per state)",
+            states * 64,
+            states * 64,
+            approx_overlap as f64 / states as f64
+        );
+        // At this spacing the pool is a near-tie band: the boundary gap is a few
+        // nanounits of dm_abs, at the f32 input-rounding floor itself, so one
+        // entry of 6400 is the most either mode may lose.
+        assert!(
+            exact_overlap + 1 >= states * 64,
+            "compensated lost {} of {} top-64 entries at {scale:.0e}",
+            states * 64 - exact_overlap,
+            states * 64
+        );
+        assert!(
+            exact_overlap >= approx_overlap,
+            "f32 beat the compensated mode at {scale:.0e}: {approx_overlap} vs {exact_overlap}"
+        );
+    }
+}
+
+/// Keys that are all one base vector perturbed by `scale` relative noise,
+/// normalised, interleaved.
+fn cluster_keys(count: usize, dim: usize, scale: f64, seed: u64) -> Vec<f32> {
+    let mut rng = Rng::new(seed);
+    let mut base = Vec::with_capacity(dim * 2);
+    push_unit_complex(&mut rng, dim, &mut base);
+    let mut out = Vec::with_capacity(count * dim * 2);
+    let mut noise = Vec::with_capacity(dim * 2);
+    for _ in 0..count {
+        noise.clear();
+        push_unit_complex(&mut rng, dim, &mut noise);
+        let cand: Vec<f64> = base
+            .iter()
+            .zip(noise.iter())
+            .map(|(b, n)| *b as f64 + scale * *n as f64)
+            .collect();
+        let norm2: f64 = cand.iter().map(|v| v * v).sum();
+        let s = 1.0 / norm2.sqrt();
+        for v in cand {
+            out.push((v * s) as f32);
+        }
+    }
+    out
+}
+
+/// Runs `states` random steps and compares the top-64 by `dm_abs` with the f64
+/// reference. Returns `(states where the compensated set is exactly 64/64,
+/// entries the compensated set got right, entries the f32 set got right)`.
+fn top64_sweep(
+    gpu: &mut GpuScorer,
+    fx: &Fixture,
+    dim: usize,
+    states: usize,
+    seed: u64,
+) -> (usize, usize, usize) {
+    let mut exact_full = 0usize;
+    let mut exact_overlap = 0usize;
+    let mut approx_overlap = 0usize;
+    for s in 0..states {
+        let st = StepFixture::new(dim, seed + s as u64 * 7919);
+        let want: Vec<f64> = (0..fx.count).map(|c| dm_reference(fx, &st, c)).collect();
+        let want_top = top64_of(&want);
+
+        gpu.set_precise(true);
+        let exact = gpu.run(&st.input()).expect("precise run");
+        gpu.set_precise(false);
+        let approx = gpu.run(&st.input()).expect("approximate run");
+
+        let exact_top = top64(&exact.dm_abs);
+        if exact_top == want_top {
+            exact_full += 1;
+        }
+        exact_overlap += exact_top
+            .iter()
+            .filter(|i| want_top.binary_search(i).is_ok())
+            .count();
+        approx_overlap += top64(&approx.dm_abs)
+            .iter()
+            .filter(|i| want_top.binary_search(i).is_ok())
+            .count();
+    }
+    (exact_full, exact_overlap, approx_overlap)
+}
+
+#[test]
+fn precise_is_deterministic() {
+    let (count, dim) = (37usize, 64usize);
+    let fx = Fixture::new(count, dim, 0x0de7_0011);
+    let st = StepFixture::new(dim, 0x0de7_0022);
+
+    let Some(mut gpu) = gpu_or_skip(count, dim) else {
+        return;
+    };
+    gpu.upload(&fx.batch()).expect("upload");
+    gpu.set_precise(true);
+    assert!(gpu.precise(), "the compensated pipeline is unavailable");
+
+    let first = gpu.run(&st.input()).expect("first precise run");
+    let second = gpu.run(&st.input()).expect("second precise run");
+
+    assert_eq!(bits(&first.dm_abs), bits(&second.dm_abs));
+    assert_eq!(bits(&first.padic_dot), bits(&second.padic_dot));
+    assert_eq!(bits(&first.raw_fit), bits(&second.raw_fit));
+    assert_eq!(bits(&first.bridge_sim), bits(&second.bridge_sim));
+    assert_eq!(bits(&first.neg_dot), bits(&second.neg_dot));
+    assert_eq!(bits(&first.neg_padic_dot), bits(&second.neg_padic_dot));
+    assert_eq!(bits(&first.gpcc_sim), bits(&second.gpcc_sim));
+
+    // Switching modes and back must not change the compensated result either:
+    // both pipelines share the candidate buffer.
+    gpu.set_precise(false);
+    let _ = gpu.run(&st.input()).expect("approximate run");
+    gpu.set_precise(true);
+    let third = gpu.run(&st.input()).expect("third precise run");
+    assert_eq!(bits(&first.dm_abs), bits(&third.dm_abs));
+    assert_eq!(bits(&first.gpcc_sim), bits(&third.gpcc_sim));
+    println!("[precise] two compensated runs are bit-identical, and a mode switch in between changes nothing");
+}
+
+#[test]
+fn precise_costs_little() {
+    let (count, dim) = (4305usize, 2048usize);
+    let fx = Fixture::new(count, dim, 0x0c05_4305);
+    let st = StepFixture::new(dim, 0x0c05_2048);
+    let want = reference_all(&fx, &st);
+
+    let Some(mut gpu) = gpu_or_skip(count, dim) else {
+        return;
+    };
+    gpu.upload(&fx.batch()).expect("upload");
+
+    // Full 4305 x 7 matrix, both modes, against the f64 reference.
+    gpu.set_precise(false);
+    let approx = gpu.run(&st.input()).expect("approximate run");
+    gpu.set_precise(true);
+    let exact = gpu.run(&st.input()).expect("precise run");
+    println!("[precise] full {count} x 7 matrix:");
+    print_error_table("[precise] f32", &approx, &want);
+    print_error_table("[precise] compensated", &exact, &want);
+
+    // Polaris ramps its clocks for a few hundred ms; warm both modes on wall time.
+    let warm = std::time::Instant::now();
+    let mut warmups = 0u32;
+    while warm.elapsed() < std::time::Duration::from_millis(400) {
+        gpu.set_precise(false);
+        gpu.run(&st.input()).expect("warmup");
+        gpu.set_precise(true);
+        gpu.run(&st.input()).expect("warmup");
+        warmups += 1;
+    }
+
+    // Interleaved A/B samples so a clock drift hits both modes equally.
+    const ITERS: usize = 20;
+    let mut ms_approx = Vec::with_capacity(ITERS);
+    let mut ms_precise = Vec::with_capacity(ITERS);
+    for _ in 0..ITERS {
+        gpu.set_precise(false);
+        let t = std::time::Instant::now();
+        std::hint::black_box(gpu.run(&st.input()).expect("timed approximate run"));
+        ms_approx.push(t.elapsed().as_secs_f64() * 1000.0);
+
+        gpu.set_precise(true);
+        let t = std::time::Instant::now();
+        std::hint::black_box(gpu.run(&st.input()).expect("timed precise run"));
+        ms_precise.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[v.len() / 2]
+    };
+    let ms_a = median(&mut ms_approx);
+    let ms_p = median(&mut ms_precise);
+
+    // Per candidate per pass: 4 complex tensors * 8 B + 2 real tensors * 4 B.
+    let bytes = count as f64 * dim as f64 * 40.0;
+    let gbs = |ms: f64| bytes / (ms / 1000.0) / 1e9;
+    println!(
+        "[precise] run() {count} x {dim}, median of {ITERS} interleaved single calls \
+         ({warmups} warmup pairs):\n\
+         [precise]   f32          {ms_a:.3} ms   {:.1} GB/s\n\
+         [precise]   compensated  {ms_p:.3} ms   {:.1} GB/s\n\
+         [precise]   ratio        {:.2}x",
+        gbs(ms_a),
+        gbs(ms_p),
+        ms_p / ms_a
+    );
+    // Timing is reported, not asserted (one GPU, one noisy driver path); only a
+    // number that means "the kernel did not run" fails.
+    assert!(ms_a > 0.05 && ms_p > 0.05, "timing looks like a no-op");
+}
+
+// ---------------------------------------------------------------------------
+// 10. compensated accumulation: GpuKeys::set_precise
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gpukeys_precise_matches_reference() {
+    let cases = [(777usize, 256usize, "777x256"), (37, 63, "37x63 odd dim")];
+    for (count, dim, label) in cases {
+        let keys = keys_fixture(count, dim, 0x9c0d_e001 + count as u64);
+        let state = state_fixture(dim, 0x9c0d_e002 + dim as u64);
+        let want = keys_reference(&keys, &state, count, dim);
+
+        let Some(mut gpu) = gpukeys_or_skip(count, dim) else {
+            return;
+        };
+        gpu.upload(&keys).expect("upload");
+
+        assert!(!gpu.precise(), "scan must default to the plain kernel");
+        let approx = gpu.run(&state).expect("plain scan");
+        let (approx_rel, _) = assert_matches(&format!("{label} f32"), &approx, &want);
+
+        gpu.set_precise(true);
+        assert!(gpu.precise(), "{label}: compensated scan is unavailable");
+        let exact = gpu.run(&state).expect("compensated scan");
+        let (exact_rel, exact_abs) = assert_matches(&format!("{label} precise"), &exact, &want);
+
+        println!(
+            "{label}: {count} oscillators x {dim}, scan max rel f32 {approx_rel:.3e} -> \
+             compensated {exact_rel:.3e} (max abs {exact_abs:.3e})"
+        );
+        assert!(
+            exact_rel <= 1.0e-7,
+            "{label}: compensated scan max relative error {exact_rel:e} is above 1e-7"
+        );
+    }
+}
+
+
 

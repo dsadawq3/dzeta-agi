@@ -15,8 +15,8 @@
 // through the uniform.
 //
 // This file is the body of TWO compiled variants, and it is the only copy of the
-// loop. `//@@ACC@@` is replaced at pipeline build time with either
-// `scorer_acc_plain.wgsl` (f32 accumulators, the original kernel) or
+// loop. The accumulator marker line below is replaced at pipeline build time with
+// either `scorer_acc_plain.wgsl` (f32 accumulators, the original kernel) or
 // `scorer_acc_precise.wgsl` (Neumaier-compensated accumulators with exact
 // two-float products, `GpuScorer::set_precise(true)`). The body only touches the
 // accumulators through `acc_*` helpers, so both variants run the same loads, the
@@ -135,17 +135,7 @@ fn score_candidates(
         out[o + 0u] = acc_abs(s.dm_re, s.dm_im);
         out[o + 1u] = acc_value(s.padic_dot);
         out[o + 2u] = acc_abs(s.raw_re, s.raw_im);
-
-        var bridge = 0.0;
-        let pn = acc_value(s.bridge_pn);
-        let qn = acc_value(s.bridge_qn);
-        if (pn > 1.0e-30 && qn > 1.0e-30) {
-            let mag = acc_abs(s.bridge_re, s.bridge_im);
-            bridge = mag / sqrt(pn * qn);
-            bridge = clamp(bridge, 0.0, 1.0);
-        }
-        out[o + 3u] = bridge;
-
+        out[o + 3u] = bridge_value(s);
         out[o + 4u] = acc_abs(s.neg_re, s.neg_im);
         out[o + 5u] = acc_value(s.neg_padic_dot);
         out[o + 6u] = max(0.0, acc_value(s.gpcc));

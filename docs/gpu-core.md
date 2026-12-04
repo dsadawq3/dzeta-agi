@@ -59,6 +59,71 @@ compute limit. Two earlier shapes were slower *and* wrong:
 | 1 candidate per workgroup, 256 thr, LDS tree over 256 | corrupt past the first resident tranche |
 | 4 candidates per workgroup, 64 thr each, 64-lane tree | exact, 159.9 GB/s |
 
+## Compensated mode: `set_precise(true)`
+
+The seven scalars are accumulated in `f32` by default, and 2048 terms of a dot
+product lose ~5.7e-6 relative that way. On the running model that is enough to
+reorder near-tied candidates and flip the argmax after 12-33 generated tokens
+(`tools/model-parity`). Both `GpuScorer` and `GpuKeys` therefore build a second
+pipeline and expose a flag:
+
+```rust
+gpu.set_precise(true);          // compensated accumulators from now on
+let dots = gpu.run(&input)?;    // same buffers, same bind group, no re-upload
+gpu.precise()                   // false if the adapter could not build it
+```
+
+What the compensated pipeline does, all of it in `scorer_acc_precise.wgsl` /
+`keys_acc_precise.wgsl` (the loop itself is shared, injected at the marker in
+`scorer.wgsl` / `keys.wgsl`):
+
+1. **Neumaier summation.** Every scalar accumulator is an `(s, c)` pair; the step
+   is branchless (`select` on the larger operand, since a per-lane `if` diverges
+   inside a wave and the driver issues both sides anyway).
+2. **Exact products.** An `f32` product is rounded before it is summed, and on
+   `dim 2048` that rounding alone is ~2e-7 relative once the summation is fixed.
+   `two_prod` returns `(p, e)` with `p + e = a * b` exactly, and both halves go
+   into the accumulator - separately, never as a pre-summed pair.
+   **The split is `bitcast<u32>(a) & 0xfffff000`, never `fma`**: naga lowers WGSL
+   `fma` to a plain multiply plus add on this driver, so an fma-based `two_prod`
+   returns a residual of exactly 0 and every pair collapses to its high half.
+3. **Compensated reduction.** The 64-lane tree merges `(s, c)` pairs
+   (`c_merge`) instead of adding finished lanes, so the tree does not reintroduce
+   the error the loop just removed.
+4. **Double-float magnitudes and ratio.** `|z|` squares in `two_prod`, folds the
+   residual of `sqrt` back in, and rounds once; `bridge_sim` divides two
+   double-float quantities through a corrected quotient. Without this the
+   reported magnitude sits a full ulp (1.19e-7) from the truth even with a
+   perfect sum - two roundings instead of one.
+
+Measured on the same RX 580, `--test-threads=1`, count 4305 x dim 2048:
+
+```
+                     max rel   rms rel   max abs   values > 1e-7   run()     traffic
+f32                  6.7e-6    2.2e-7..5.2e-7   1.1e-8   13417 / 30135   2.199 ms  160.4 GB/s
+compensated          5.9e-8    2.5e-8          3.7e-9       0 / 30135   2.736 ms  128.9 GB/s
+```
+
+Per scalar, compensated mode: `dm_abs 5.83e-8`, `padic_dot 5.93e-8`,
+`raw_fit 5.83e-8`, `bridge_sim 5.83e-8`, `neg_dot 5.82e-8`,
+`neg_padic_dot 5.83e-8`, `gpcc_sim 5.91e-8` — between a quarter and a half of an
+f32 ulp (2^-23 = 1.19e-7), i.e. the values are the correctly rounded result of
+exact arithmetic on the same inputs. `GpuKeys`' scan goes 2.9e-6 -> 5.6e-8.
+
+Cost: **1.24x** of the plain kernel (2.199 -> 2.736 ms, 160.4 -> 128.9 GB/s). The
+kernel was already at ~92% of the card's streaming rate, so the extra ALU has to
+eat into it: 31 exact products per element (~5 shared-input multiplies each) plus
+~62 branchless Neumaier steps. The first version, with a branching `c_add`, cost
+1.37x; removing the divergence is most of the difference. Cutting the
+double-float `|p|^2 |q|^2` product for `bridge_sim` would save ~7 of the 31
+products per element and bring `bridge_sim` back to ~1.2e-7, so it is kept.
+
+`GpuWeyl` also has `set_precise`/`precise`, and they are a **no-op by design**:
+that transform is already carried in two-float arithmetic end to end (split-bit
+`two_prod`, `two_sum`, compensated 64-lane reduction) because its phase reaches
+6e5 rad, and it measures 2e-7 rms relative - the class this flag buys elsewhere.
+The flag is stored so callers can set it uniformly on every GPU object.
+
 ## The driver trap this crate is built around
 
 On this driver a workgroup reduction that crosses a wavefront returns wrong
@@ -100,6 +165,20 @@ cargo test -p dzeta-gpu -- --nocapture
    vectors, all matching the reference.
 5. `run_timing_4305x2048` — full-array correctness check, then a 300 ms clock
    warmup (Polaris ramps) and 20 timed runs.
+6. `precise_matches_reference_tight` — 300x2048, all seven scalars, `f64`
+   reference: the compensated mode must stay under 1e-7 relative, and the f32
+   mode's error is printed next to it for scale.
+7. `precise_keeps_top64` — 100 random states, top-64 by `dm_abs` against the
+   `f64` reference: the compensated set must be identical in all 100; the f32
+   overlap is printed. A second, clustered pool (candidates that are one base
+   vector plus 1.5e-4..5e-4 relative noise) puts the boundary gap at a few
+   nanounits of `dm_abs`, where the f32 mode starts losing entries.
+8. `precise_is_deterministic` — two compensated runs are bit-identical, including
+   with a mode switch in between.
+9. `precise_costs_little` — 4305x2048: the full 4305 x 7 error table in both
+   modes, then 20 interleaved single-call samples per mode (median) and the ratio.
+10. `gpukeys_precise_matches_reference` — the GP scan's compensated mode against
+    its `f64` reference, plus the plain number for comparison.
 
 GPU assertions are gated on an adapter: with no Vulkan or DX12 device the tests
 print a warning and skip instead of failing.
@@ -152,3 +231,9 @@ the inner loop is written out sixteen times with sixteen accumulators.
 Shape validation is shared with the scorer: `GpuError::Shape` names the slice, the
 expected length and the length received, for `keys` (`count*dim*2`), `state`
 (`dim*2`) and `weights` (`count`).
+
+`GpuKeys::set_precise(true)` switches the scan to the compensated accumulators
+described above (2.9e-6 -> 5.6e-8 relative on 777x256). `accumulate` is
+deliberately not affected: it reduces over candidates rather than dimensions, has
+no cross-thread reduction to compensate, and its error is dominated by the f32
+weight vector the caller hands it.

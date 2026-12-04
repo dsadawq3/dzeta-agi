@@ -23,15 +23,14 @@ fn c_zero() -> C {
     return C(0.0, 0.0);
 }
 
+// Branchless Neumaier step (see `scorer_acc_precise.wgsl`: a per-lane `if`
+// diverges inside a wave).
 fn c_add(a: C, x: f32) -> C {
     let t = a.s + x;
-    var c = a.c;
-    if (abs(a.s) >= abs(x)) {
-        c = c + ((a.s - t) + x);
-    } else {
-        c = c + ((x - t) + a.s);
-    }
-    return C(t, c);
+    let big = abs(a.s) >= abs(x);
+    let hi = select(x, a.s, big);
+    let lo = select(a.s, x, big);
+    return C(t, a.c + ((hi - t) + lo));
 }
 
 fn c_merge(a: C, b: C) -> C {

@@ -23,7 +23,7 @@
 // buffer streams past it.
 //
 // Like `scorer.wgsl`, this file is the body of two compiled variants: the
-// `//@@ACC@@` marker is replaced by `keys_acc_plain.wgsl` or
+// accumulator marker line is replaced by `keys_acc_plain.wgsl` or
 // `keys_acc_precise.wgsl` (`GpuKeys::set_precise`). The loop and the reduction
 // are shared; only the accumulator type and its arithmetic differ.
 

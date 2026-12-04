@@ -238,6 +238,9 @@ pub struct GpuWeyl {
     finish_plain_pipeline: wgpu::ComputePipeline,
     finish_di_pipeline: wgpu::ComputePipeline,
     di_pipeline: wgpu::ComputePipeline,
+    /// Last value passed to [`GpuWeyl::set_precise`]; see its docs, the arithmetic
+    /// is compensated in both states.
+    precise_flag: bool,
 }
 
 impl GpuWeyl {
@@ -672,6 +675,7 @@ impl GpuWeyl {
             finish_plain_pipeline,
             finish_di_pipeline,
             di_pipeline,
+            precise_flag: false,
         })
     }
 
@@ -792,6 +796,25 @@ impl GpuWeyl {
             ampl: self.out_scratch[..2 * self.dim].to_vec(),
             padic: self.out_scratch[2 * self.dim..].to_vec(),
         })
+    }
+
+    /// Switches the transform to compensated (Neumaier) accumulation.
+    ///
+    /// A no-op, and deliberately so: `GpuWeyl` is already carried in two-float
+    /// arithmetic end to end (split-bit `two_prod`, `two_sum`/`quick_two_sum`,
+    /// and a compensated 64-lane reduction in `weyl_reduce_norm`), because the
+    /// phase `theta * zeta_basis` reaches ~6e5 rad where an f32 ulp is wider
+    /// than the phase itself. Its measured accuracy is 2e-7 rms relative, i.e.
+    /// the same class this flag buys elsewhere. The flag is stored and reported
+    /// so callers can set it uniformly on every GPU object.
+    pub fn set_precise(&mut self, precise: bool) {
+        self.precise_flag = precise;
+    }
+
+    /// What [`GpuWeyl::set_precise`] was last set to; the transform's arithmetic
+    /// does not change, it is compensated in both states.
+    pub fn precise(&self) -> bool {
+        self.precise_flag
     }
 
     /// One-line description of the adapter actually in use.

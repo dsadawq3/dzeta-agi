@@ -126,6 +126,12 @@ impl super::Field {
             transition: &transition,
             query: &query,
         };
+        // Compensated accumulation is the default: it costs ~24% and keeps the
+        // generated text identical to the f64 CPU path. `DZETA_GPU_FAST=1`
+        // switches back to plain f32 for speed measurements.
+        if std::env::var_os("DZETA_GPU_FAST").is_none() {
+            scorer.set_precise(true);
+        }
         if let Err(error) = scorer.upload(&batch) {
             eprintln!("dzeta: GPU upload failed, staying on the CPU: {error}");
             self.gpu_requested = false;
@@ -146,6 +152,9 @@ impl super::Field {
                 return false;
             }
         };
+        if std::env::var_os("DZETA_GPU_FAST").is_none() {
+            keys_scorer.set_precise(true);
+        }
         if let Err(error) = keys_scorer.upload(&osc_keys) {
             eprintln!("dzeta: GPU keys upload failed: {error}");
             self.gpu_requested = false;
@@ -191,7 +200,10 @@ impl super::Field {
         ampl: &mut Vec<Cx>,
         padic: &mut Vec<f64>,
     ) -> bool {
-        if !self.gpu_requested {
+        // Off by default: the kernel receives the signature as f32 and that
+        // quantization alone produces ~2e-7 amplitude error, enough to flip a
+        // near-tie over a long generation. `DZETA_GPU_WEYL=1` opts in.
+        if !self.gpu_requested || std::env::var_os("DZETA_GPU_WEYL").is_none() {
             return false;
         }
         let Some(state) = self.gpu.as_mut() else {

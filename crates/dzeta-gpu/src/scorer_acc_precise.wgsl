@@ -56,15 +56,16 @@ fn c_zero() -> C {
 }
 
 // Neumaier add of one f32 term.
+//
+// Branchless on purpose: a per-lane `if` on |a.s| >= |x| diverges inside a wave
+// and the driver runs both sides anyway, so the larger and smaller operands are
+// selected with `select` instead. Same value, same rounding, one straight line.
 fn c_add(a: C, x: f32) -> C {
     let t = a.s + x;
-    var c = a.c;
-    if (abs(a.s) >= abs(x)) {
-        c = c + ((a.s - t) + x);
-    } else {
-        c = c + ((x - t) + a.s);
-    }
-    return C(t, c);
+    let big = abs(a.s) >= abs(x);
+    let hi = select(x, a.s, big);
+    let lo = select(a.s, x, big);
+    return C(t, a.c + ((hi - t) + lo));
 }
 
 // a += b, b in full (s, c) precision.
@@ -130,9 +131,15 @@ fn acc_value(a: C) -> f32 {
 }
 
 // |(x, y)| from two compensated components, in double-float:
-// squares via two_prod, two_sum on the high halves, then one Newton correction
-// of the low part, with a single final rounding to f32.
-fn acc_abs(x: C, y: C) -> f32 {
+// squares via two_prod, two_sum on the high halves, then the sqrt residual
+// (including the rounding of sqrt itself) folded back in, with a single final
+// rounding to f32.
+//
+// Correcting the sqrt matters: `sqrt(s)` rounds to 0.5 ulp on its own, and an
+// uncorrected second rounding of the sum lands the reported magnitude at a full
+// ulp (1.19e-7 relative), which is exactly the error this mode is meant to be
+// below.
+fn c_abs_pair(x: C, y: C) -> vec2<f32> {
     let xh = x.s + x.c;
     let xl = x.c - (xh - x.s);
     let yh = y.s + y.c;
@@ -141,13 +148,68 @@ fn acc_abs(x: C, y: C) -> f32 {
     let py = two_prod(yh, yh);
     let s = px.x + py.x;
     if (s <= 0.0) {
-        return 0.0;
+        return vec2<f32>(0.0, 0.0);
     }
     let v = s - px.x;
     let lo = ((px.x - (s - v)) + (py.x - v))
         + ((px.y + 2.0 * xh * xl) + (py.y + 2.0 * yh * yl));
     let h = sqrt(s);
-    return h + lo / (2.0 * h);
+    let hh = two_prod(h, h);
+    let r = ((s - hh.x) - hh.y) + lo;
+    return vec2<f32>(h, r / (2.0 * h));
+}
+
+fn acc_abs(x: C, y: C) -> f32 {
+    let h = c_abs_pair(x, y);
+    return h.x + h.y;
+}
+
+// A compensated sum as a (hi, lo) pair, renormalised.
+fn c_pair(a: C) -> vec2<f32> {
+    let hi = a.s + a.c;
+    return vec2<f32>(hi, a.c - (hi - a.s));
+}
+
+// (hi, lo) product of two pairs; the terms below x.y * y.y are negligible.
+fn df_mul(x: vec2<f32>, y: vec2<f32>) -> vec2<f32> {
+    let p = two_prod(x.x, y.x);
+    return vec2<f32>(p.x, p.y + (x.x * y.y + x.y * y.x));
+}
+
+// sqrt of a pair, corrected for the rounding of sqrt(hi).
+fn df_sqrt(x: vec2<f32>) -> vec2<f32> {
+    if (x.x <= 0.0) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    let h = sqrt(x.x);
+    let hh = two_prod(h, h);
+    let r = ((x.x - hh.x) - hh.y) + x.y;
+    return vec2<f32>(h, r / (2.0 * h));
+}
+
+// x / y to one final rounding: the quotient is corrected by the exact residual
+// of q * y, so the result is the correctly rounded ratio.
+fn df_div(x: vec2<f32>, y: vec2<f32>) -> f32 {
+    let q = x.x / y.x;
+    if (q == 0.0) {
+        return 0.0;
+    }
+    let p = two_prod(q, y.x);
+    let r = (((x.x - p.x) - p.y) + x.y) - q * y.y;
+    return q + r / y.x;
+}
+
+// bridge_sim, assembled from the compensated parts:
+//   |Re(conj(p) q) + i Im(conj(p) q)| / sqrt(|p|^2 |q|^2)
+fn bridge_value(a: Acc) -> f32 {
+    let pn = c_pair(a.bridge_pn);
+    let qn = c_pair(a.bridge_qn);
+    if (pn.x > 1.0e-30 && qn.x > 1.0e-30) {
+        let num = c_abs_pair(a.bridge_re, a.bridge_im);
+        let den = df_sqrt(df_mul(pn, qn));
+        return clamp(df_div(num, den), 0.0, 1.0);
+    }
+    return 0.0;
 }
 
 // Reduction-tree step: merge two lane totals without dropping either

@@ -22,6 +22,18 @@
 //! uniform. Arithmetic is `f32` with every product written out, so the rounding
 //! order never depends on the compiler.
 //!
+//! Two accumulator variants are built from the same kernel body
+//! (`scorer.wgsl`): the plain `f32` one, and a compensated one selected by
+//! [`GpuScorer::set_precise`]. The plain variant accumulates 2048 terms in `f32`
+//! and lands ~5.7e-6 relative from the `f64` reference on the production shape,
+//! which is enough to flip the argmax after a dozen generated tokens. The
+//! compensated variant keeps a Neumaier `(sum, comp)` pair per scalar, carries the
+//! exact residual of every product (Dekker `two_prod` with a bit-mask split -
+//! WGSL `fma` is **not** fused on this driver, so an fma-based `two_prod`
+//! collapses to its high half), merges the compensations through the 64-lane
+//! reduction, and forms the magnitudes in double-float. It measures ~5.8e-8
+//! relative, i.e. one f32 rounding, for ~1.3x the wall time.
+//!
 //! The 64-lane reduction width is a correctness requirement on this hardware, not
 //! a preference. Driver 30.0.15021 on the RX 580 (Polaris) returns wrong values
 //! for workgroup reductions that cross a wavefront: the same data verified with
@@ -93,6 +105,11 @@ fn scorer_source(precise: bool) -> String {
     } else {
         SCORER_ACC_PLAIN
     };
+    assert_eq!(
+        SCORER_WGSL.matches("//@@ACC@@").count(),
+        1,
+        "scorer.wgsl must contain exactly one accumulator marker"
+    );
     SCORER_WGSL.replace("//@@ACC@@", acc)
 }
 

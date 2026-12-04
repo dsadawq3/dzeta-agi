@@ -506,6 +506,11 @@ fn candidate_dots(ctx: &ScoreContext<'_>, k: usize) -> CandidateDots {
     if let Some(dots) = ctx.dots {
         return dots[k];
     }
+    candidate_dots_cpu(ctx, k)
+}
+
+/// Exact f64 dots for one candidate, ignoring any precomputed (GPU) values.
+fn candidate_dots_cpu(ctx: &ScoreContext<'_>, k: usize) -> CandidateDots {
     let cs = &ctx.statics[k];
     let candidate = Candidate {
         score: 0.0,
@@ -577,6 +582,12 @@ fn similarity_from_dot_abs(dot_abs: f64, left_norm: f64, right_norm: f64) -> f64
 }
 
 fn score_candidate(ctx: &ScoreContext<'_>, k: usize) -> f64 {
+    let dots = candidate_dots(ctx, k);
+    score_with_dots(ctx, k, dots)
+}
+
+/// The scoring formula for one candidate, given its dots.
+fn score_with_dots(ctx: &ScoreContext<'_>, k: usize, dots: CandidateDots) -> f64 {
     let statics = ctx.statics;
     let cs = &statics[k];
     let oscs = ctx.oscs;
@@ -662,7 +673,6 @@ fn score_candidate(ctx: &ScoreContext<'_>, k: usize) -> f64 {
         oscillator: cs.oscillator,
         prototype: cs.prototype,
     };
-    let dots = candidate_dots(ctx, k);
     let abs_dm = dots.dm_abs;
     let padic_match =
         0.5 + 0.5 * cosine_from_dot(dots.padic_dot, ctx.routed_padic_norm, cs.padic_norm);
@@ -1188,8 +1198,7 @@ impl super::Field {
                 &routed_padic,
             );
             let precomputed_dots: Option<&[CandidateDots]> = gpu_dots.as_deref();
-            let candidate_scores: Vec<f64> = {
-                let context = ScoreContext {
+            let context = ScoreContext {
                     oscs: &self.oscs,
                     statics: &statics,
                     recent: &recently_generated,
@@ -1211,19 +1220,30 @@ impl super::Field {
                     run3,
                     anchor_present,
                     dots: precomputed_dots,
-                };
-                if parallel_candidates {
-                    (0..statics.len())
-                        .into_par_iter()
-                        .map(|k| score_candidate(&context, k))
-                        .collect()
-                } else {
-                    (0..statics.len())
-                        .map(|k| score_candidate(&context, k))
-                        .collect()
-                }
+            };
+            let candidate_scores: Vec<f64> = if parallel_candidates {
+                (0..statics.len())
+                    .into_par_iter()
+                    .map(|k| score_candidate(&context, k))
+                    .collect()
+            } else {
+                (0..statics.len())
+                    .map(|k| score_candidate(&context, k))
+                    .collect()
             };
 
+            let mut candidate_scores = candidate_scores;
+            // GPU dots are computed from f32 storage, so near-ties can be
+            // decided differently than on the f64 CPU path. Re-score the
+            // shortlist with exact CPU dots: the ranking is still the GPU's,
+            // but the winner is decided on exact numbers.
+            if gpu_dots.is_some() {
+                let shortlist = shortlist_top(&candidate_scores, RERANK_SHORTLIST);
+                for &k in &shortlist {
+                    let exact = candidate_dots_cpu(&context, k);
+                    candidate_scores[k] = score_with_dots(&context, k, exact);
+                }
+            }
             let mut raw: Vec<Candidate> = Vec::with_capacity(statics.len());
             for (k, score) in candidate_scores.iter().enumerate() {
                 if *score > 1e-12 {
@@ -1631,6 +1651,22 @@ impl super::Field {
         self.geometry_cache = Some(cache.clone());
         cache
     }
+}
+
+/// How many candidates the GPU shortlist is re-scored for on the CPU.
+const RERANK_SHORTLIST: usize = 64;
+
+/// Indices of the `count` highest scores, descending (ties by index).
+fn shortlist_top(scores: &[f64], count: usize) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..scores.len()).filter(|&k| scores[k] > 1.0e-12).collect();
+    indices.sort_unstable_by(|&left, &right| {
+        scores[right]
+            .partial_cmp(&scores[left])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| left.cmp(&right))
+    });
+    indices.truncate(count);
+    indices
 }
 
 /// Same weights as [`gpcc_weight`], from precomputed similarities (GPU path).

@@ -88,3 +88,16 @@ fn bridge_add(a: Acc, g: vec2<f32>, t: vec2<f32>, q: vec2<f32>) -> Acc {
     r.bridge_qn = r.bridge_qn + (q.x * q.x + q.y * q.y);
     return r;
 }
+
+// bridge_sim from the finished candidate: the same expression the kernel always
+// used, unchanged.
+fn bridge_value(a: Acc) -> f32 {
+    let pn = a.bridge_pn;
+    let qn = a.bridge_qn;
+    var v = 0.0;
+    if (pn > 1.0e-30 && qn > 1.0e-30) {
+        let mag = sqrt(a.bridge_re * a.bridge_re + a.bridge_im * a.bridge_im);
+        v = clamp(mag / sqrt(pn * qn), 0.0, 1.0);
+    }
+    return v;
+}

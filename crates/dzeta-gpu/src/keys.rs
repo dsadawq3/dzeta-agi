@@ -51,6 +51,26 @@ use crate::{
 
 const KEYS_WGSL: &str = include_str!("keys.wgsl");
 const ACCUM_WGSL: &str = include_str!("keys_accum.wgsl");
+const KEYS_ACC_PLAIN: &str = include_str!("keys_acc_plain.wgsl");
+const KEYS_ACC_PRECISE: &str = include_str!("keys_acc_precise.wgsl");
+
+/// The scan body with one of the two accumulator blocks substituted.
+///
+/// `keys.wgsl` holds the loop and the reduction tree once; only the accumulator
+/// arithmetic differs between the plain and the compensated pipeline.
+fn keys_source(precise: bool) -> String {
+    let acc = if precise {
+        KEYS_ACC_PRECISE
+    } else {
+        KEYS_ACC_PLAIN
+    };
+    assert_eq!(
+        KEYS_WGSL.matches("//@@ACC@@").count(),
+        1,
+        "keys.wgsl must contain exactly one accumulator marker"
+    );
+    KEYS_WGSL.replace("//@@ACC@@", acc)
+}
 
 /// Threads per workgroup in `keys_accum.wgsl`: one complex element per thread.
 ///
@@ -80,6 +100,9 @@ fn candidates_per_dispatch() -> usize {
 
 /// Bytes of workgroup memory the reduction needs: one `f32` per thread.
 const REDUCTION_BYTES: u32 = 4 * WORKGROUP_SIZE;
+
+/// Bytes the compensated reduction needs: one `(s, c)` pair per thread.
+const PRECISE_REDUCTION_BYTES: u32 = 8 * WORKGROUP_SIZE;
 
 /// Uniform block shared with `keys.wgsl`.
 ///
@@ -151,6 +174,11 @@ pub struct GpuKeys {
     staging: wgpu::Buffer,
     chunks: Vec<Chunk>,
     pipeline: wgpu::ComputePipeline,
+    /// Compensated variant of the scan; `None` when the adapter cannot hold the
+    /// wider workgroup reduction.
+    precise_pipeline: Option<wgpu::ComputePipeline>,
+    /// Whether `run` dispatches the compensated scan.
+    want_precise: bool,
     /// `count` (index, weight bits) pairs: the compacted weight vector.
     table: wgpu::Buffer,
     table_scratch: Vec<u32>,
@@ -257,9 +285,10 @@ impl GpuKeys {
 
         // Pipeline. A broken shader comes back as an error instead of a panic.
         let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let plain_source = keys_source(false);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("dzeta-keys module"),
-            source: wgpu::ShaderSource::Wgsl(KEYS_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(plain_source.as_str().into()),
         });
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("dzeta-keys bgl"),
@@ -283,6 +312,25 @@ impl GpuKeys {
             compilation_options: Default::default(),
             cache: None,
         });
+        let precise_pipeline = if limits.max_compute_workgroup_storage_size
+            >= PRECISE_REDUCTION_BYTES
+        {
+            let precise_source = keys_source(true);
+            let precise_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("dzeta-keys module precise"),
+                source: wgpu::ShaderSource::Wgsl(precise_source.as_str().into()),
+            });
+            Some(device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("dzeta-keys scan precise"),
+                layout: Some(&pipeline_layout),
+                module: &precise_module,
+                entry_point: Some("scan_keys"),
+                compilation_options: Default::default(),
+                cache: None,
+            }))
+        } else {
+            None
+        };
         if let Some(err) = pollster::block_on(error_scope.pop()) {
             return Err(GpuError::Device {
                 stage: "pipeline creation",
@@ -498,6 +546,8 @@ impl GpuKeys {
             staging,
             chunks,
             pipeline,
+            precise_pipeline,
+            want_precise: false,
             table,
             table_scratch: vec![0u32; count * 2],
             acc_out,
@@ -535,12 +585,13 @@ impl GpuKeys {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("dzeta-keys run"),
             });
+        let pipeline = self.active_scan_pipeline()?;
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("dzeta-keys scan"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(pipeline);
             for chunk in &self.chunks {
                 pass.set_bind_group(0, &chunk.bind_group, &[]);
                 pass.dispatch_workgroups(chunk.grid, 1, 1);
@@ -714,6 +765,47 @@ impl GpuKeys {
             });
         }
         Ok(out)
+    }
+
+    /// Switches the scan's accumulator to compensated (Neumaier) summation.
+    ///
+    /// The flag selects a pipeline; the key buffer, the state buffer and the
+    /// bind groups are shared, so it can be toggled between calls. The scan's
+    /// output is `max(0, Re(sum conj(keys[c]) * state))`, so a plain f32 sum
+    /// (~5e-6 relative on dim 2048) can both move a similarity across the clamp
+    /// and reorder the oscillators the sampler picks; this mode keeps it to
+    /// ~6e-8, i.e. one rounding.
+    ///
+    /// [`GpuKeys::accumulate`] is not affected: it is a different kernel, it
+    /// reduces over candidates rather than dimensions, and its error is
+    /// dominated by the f32 weight vector it is given.
+    ///
+    /// On an adapter whose workgroup storage cannot hold the wider reduction the
+    /// compensated pipeline is not built; the flag then stays off,
+    /// [`GpuKeys::precise`] reports `false`, and [`GpuKeys::run`] returns
+    /// [`GpuError::Unsupported`] instead of silently scanning in f32.
+    pub fn set_precise(&mut self, precise: bool) {
+        self.want_precise = precise;
+    }
+
+    /// Whether [`GpuKeys::run`] currently dispatches the compensated scan.
+    pub fn precise(&self) -> bool {
+        self.want_precise && self.precise_pipeline.is_some()
+    }
+
+    /// The scan pipeline `run` must dispatch for the current mode.
+    fn active_scan_pipeline(&self) -> Result<&wgpu::ComputePipeline, GpuError> {
+        if !self.want_precise {
+            return Ok(&self.pipeline);
+        }
+        self.precise_pipeline
+            .as_ref()
+            .ok_or_else(|| GpuError::Unsupported {
+                detail: format!(
+                    "compensated scan needs {PRECISE_REDUCTION_BYTES} B of workgroup storage, \
+                     this adapter offers less than that"
+                ),
+            })
     }
 
     /// One-line description of the adapter actually in use.
