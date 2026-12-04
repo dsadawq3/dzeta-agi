@@ -21,6 +21,11 @@
 // keys and state are separate buffers. The state is 16 KB and is read by every
 // candidate of every pass, so it stays resident in L2 while the 70.5 MB key
 // buffer streams past it.
+//
+// Like `scorer.wgsl`, this file is the body of two compiled variants: the
+// `//@@ACC@@` marker is replaced by `keys_acc_plain.wgsl` or
+// `keys_acc_precise.wgsl` (`GpuKeys::set_precise`). The loop and the reduction
+// are shared; only the accumulator type and its arithmetic differ.
 
 struct Params {
     count: u32,       // candidates in the batch
@@ -38,8 +43,7 @@ struct Params {
 @group(0) @binding(2) var<storage, read_write> out: array<f32>;
 @group(0) @binding(3) var<uniform> p: Params;
 
-// One f32 per thread: four 64-slot segments, 1024 B per workgroup.
-var<workgroup> red: array<f32, 256>;
+//@@ACC@@
 
 @compute @workgroup_size(256)
 fn scan_keys(
@@ -51,7 +55,7 @@ fn scan_keys(
     let c = p.grid_offset + wid.x * 4u + g;
     let slot = g * 64u;
 
-    var acc: f32 = 0.0;
+    var acc = acc_zero();
 
     // An out-of-range slot cannot leave early: the barriers below are reached by
     // the whole workgroup. It contributes zeros and writes nothing.
@@ -60,7 +64,7 @@ fn scan_keys(
         for (var j: u32 = t; j < p.dim; j = j + 64u) {
             let k = keys[base + j];
             let s = state[j];
-            acc = acc + (k.x * s.x + k.y * s.y);
+            acc = acc_dot2(acc, k.x, s.x, k.y, s.y);
         }
     }
 
@@ -70,13 +74,13 @@ fn scan_keys(
     var span: u32 = 32u;
     for (var i: u32 = 0u; i < 6u; i = i + 1u) {
         if (t < span) {
-            red[slot + t] = red[slot + t] + red[slot + t + span];
+            red[slot + t] = acc_add(red[slot + t], red[slot + t + span]);
         }
         workgroupBarrier();
         span = span >> 1u;
     }
 
     if (t == 0u && c < p.count) {
-        out[c] = max(0.0, red[slot]);
+        out[c] = max(0.0, acc_value(red[slot]));
     }
 }

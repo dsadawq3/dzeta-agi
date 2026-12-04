@@ -16,6 +16,7 @@ use crate::field::generate::{CandidateDots, CandidateStatic};
 pub(crate) struct GpuState {
     scorer: dzeta_gpu::GpuScorer,
     keys: dzeta_gpu::GpuKeys,
+    weyl: Option<dzeta_gpu::GpuWeyl>,
     revision: u64,
     count: usize,
 }
@@ -152,13 +153,84 @@ impl super::Field {
             return false;
         }
 
+        let weyl = self.gpu_build_weyl();
         self.gpu = Some(GpuState {
             scorer,
             keys: keys_scorer,
+            weyl,
             revision: self.revision,
             count,
         });
         true
+    }
+
+    fn gpu_build_weyl(&self) -> Option<dzeta_gpu::GpuWeyl> {
+        let constants = dzeta_gpu::WeylConstants {
+            primes: self.seed_primes.clone(),
+            theta: self.seed_theta.iter().map(|value| *value as f32).collect(),
+            energy: self.seed_energy.iter().map(|value| *value as f32).collect(),
+            padic_log: self.seed_padic_log.iter().map(|value| *value as f32).collect(),
+            prime_phase: self.seed_prime_phase.iter().map(|value| *value as f32).collect(),
+            zeta_basis: self.zeta_basis.iter().map(|value| *value as f32).collect(),
+        };
+        match dzeta_gpu::GpuWeyl::new(self.dim, &constants) {
+            Ok(weyl) => Some(weyl),
+            Err(error) => {
+                eprintln!("dzeta: GPU Weyl unavailable, reseeding on the CPU: {error}");
+                None
+            }
+        }
+    }
+
+    /// Reseeds the running state on the card. Returns `false` when the caller
+    /// must fall back to the CPU transform.
+    pub(crate) fn try_gpu_reseed(
+        &mut self,
+        text: &str,
+        dimension_interference: f64,
+        ampl: &mut Vec<Cx>,
+        padic: &mut Vec<f64>,
+    ) -> bool {
+        if !self.gpu_requested {
+            return false;
+        }
+        let Some(state) = self.gpu.as_mut() else {
+            return false;
+        };
+        let Some(weyl) = state.weyl.as_mut() else {
+            return false;
+        };
+        let signature: Vec<f32> = crate::field_state::field_impulse_signature(
+            text,
+            self.seed_primes.len(),
+        )
+        .into_iter()
+        .map(|value| value as f32)
+        .collect();
+        let interference = if dimension_interference > 0.0 {
+            Some((dimension_interference as f32, crate::hash::stable_hash(text)))
+        } else {
+            None
+        };
+        match weyl.run(&signature, interference) {
+            Ok(output) => {
+                let dim = self.dim;
+                ampl.clear();
+                ampl.reserve(dim);
+                for j in 0..dim {
+                    let re = output.ampl.get(2 * j).copied().unwrap_or(0.0) as f64;
+                    let im = output.ampl.get(2 * j + 1).copied().unwrap_or(0.0) as f64;
+                    ampl.push(Cx::new(re, im));
+                }
+                padic.clear();
+                padic.extend(output.padic.iter().take(dim).map(|value| *value as f64));
+                true
+            }
+            Err(error) => {
+                eprintln!("dzeta: GPU reseed failed, falling back to the CPU: {error}");
+                false
+            }
+        }
     }
 
     /// Candidate dots for one generation step, or `None` to use the CPU.
@@ -289,5 +361,15 @@ impl super::Field {
 
     pub(crate) fn try_gpu_accumulate(&mut self, _weights: &[f64]) -> Option<Vec<Cx>> {
         None
+    }
+
+    pub(crate) fn try_gpu_reseed(
+        &mut self,
+        _text: &str,
+        _dimension_interference: f64,
+        _ampl: &mut Vec<Cx>,
+        _padic: &mut Vec<f64>,
+    ) -> bool {
+        false
     }
 }

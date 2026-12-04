@@ -14,9 +14,16 @@
 // for the complex sections, `f32` for the real ones. Section offsets come in
 // through the uniform.
 //
-// Everything is f32 and every product is written out as `a * b - c * d` instead
-// of using a dot builtin, so the rounding order is fixed and the result is
-// bit-reproducible for a given input.
+// This file is the body of TWO compiled variants, and it is the only copy of the
+// loop. `//@@ACC@@` is replaced at pipeline build time with either
+// `scorer_acc_plain.wgsl` (f32 accumulators, the original kernel) or
+// `scorer_acc_precise.wgsl` (Neumaier-compensated accumulators with exact
+// two-float products, `GpuScorer::set_precise(true)`). The body only touches the
+// accumulators through `acc_*` helpers, so both variants run the same loads, the
+// same loop order and the same reduction tree; they differ in the arithmetic of
+// the accumulation only. Every product is still written out as `u * v` (never a
+// dot builtin, never a fused multiply-add), so the rounding order is fixed and
+// the plain variant is bit-identical to the kernel measured in docs/gpu-core.md.
 
 struct Params {
     count: u32,        // candidates in the batch
@@ -47,56 +54,7 @@ struct Params {
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
 @group(0) @binding(4) var<uniform> p: Params;
 
-// One accumulator per scalar (complex ones keep their two components separate
-// so |.| is applied after the reduction, not per element).
-struct Acc {
-    dm_re: f32,         // 1. conj(routed_fp) * keys
-    dm_im: f32,
-    padic_dot: f32,     // 2. routed_padic * padic
-    raw_re: f32,        // 3. conj(counter_fp) * keys
-    raw_im: f32,
-    bridge_re: f32,     // 4. conj(projected) * query
-    bridge_im: f32,
-    bridge_pn: f32,     //    sum |projected|^2
-    bridge_qn: f32,     //    sum |query|^2
-    neg_re: f32,        // 5. conj(routed_fp) * neg_key
-    neg_im: f32,
-    neg_padic_dot: f32, // 6. routed_padic * neg_padic
-    gpcc: f32,          // 7. Re(conj(keys) * gpcc_state)
-};
-
-// 13 f32 = 52 B per slot, 13312 B per workgroup of 256: four 64-slot segments.
-var<workgroup> red: array<Acc, 256>;
-
-fn acc_zero() -> Acc {
-    return Acc(
-        0.0, 0.0,
-        0.0,
-        0.0, 0.0,
-        0.0, 0.0, 0.0, 0.0,
-        0.0, 0.0,
-        0.0,
-        0.0,
-    );
-}
-
-fn acc_add(a: Acc, b: Acc) -> Acc {
-    return Acc(
-        a.dm_re + b.dm_re,
-        a.dm_im + b.dm_im,
-        a.padic_dot + b.padic_dot,
-        a.raw_re + b.raw_re,
-        a.raw_im + b.raw_im,
-        a.bridge_re + b.bridge_re,
-        a.bridge_im + b.bridge_im,
-        a.bridge_pn + b.bridge_pn,
-        a.bridge_qn + b.bridge_qn,
-        a.neg_re + b.neg_re,
-        a.neg_im + b.neg_im,
-        a.neg_padic_dot + b.neg_padic_dot,
-        a.gpcc + b.gpcc,
-    );
-}
+//@@ACC@@
 
 @compute @workgroup_size(256)
 fn score_candidates(
@@ -132,34 +90,29 @@ fn score_candidates(
             let npd = cand_r[p.f_neg_padic + base + j];
 
             // 1. conj(routed_fp[j]) * keys[c][j]
-            a.dm_re = a.dm_re + (routed.x * k.x + routed.y * k.y);
-            a.dm_im = a.dm_im + (routed.x * k.y - routed.y * k.x);
+            a.dm_re = acc_mul2(a.dm_re, routed.x, k.x, routed.y, k.y);
+            a.dm_im = acc_mul2(a.dm_im, routed.x, k.y, -routed.y, k.x);
 
             // 2. routed_padic[j] * padic[c][j]
-            a.padic_dot = a.padic_dot + (routed_padic * pd);
+            a.padic_dot = acc_mul(a.padic_dot, routed_padic, pd);
 
             // 3. conj(counter_fp[j]) * keys[c][j]
-            a.raw_re = a.raw_re + (counter.x * k.x + counter.y * k.y);
-            a.raw_im = a.raw_im + (counter.x * k.y - counter.y * k.x);
+            a.raw_re = acc_mul2(a.raw_re, counter.x, k.x, counter.y, k.y);
+            a.raw_im = acc_mul2(a.raw_im, counter.x, k.y, -counter.y, k.x);
 
             // 4. projected = gpcc_state[j] * transition[c][j], then
             //    conj(projected) * query[c][j] plus both squared norms.
-            let pr = gpcc.x * tr.x - gpcc.y * tr.y;
-            let pi = gpcc.x * tr.y + gpcc.y * tr.x;
-            a.bridge_re = a.bridge_re + (pr * q.x + pi * q.y);
-            a.bridge_im = a.bridge_im + (pr * q.y - pi * q.x);
-            a.bridge_pn = a.bridge_pn + (pr * pr + pi * pi);
-            a.bridge_qn = a.bridge_qn + (q.x * q.x + q.y * q.y);
+            a = bridge_add(a, gpcc, tr, q);
 
             // 5. conj(routed_fp[j]) * neg_key[c][j]
-            a.neg_re = a.neg_re + (routed.x * nk.x + routed.y * nk.y);
-            a.neg_im = a.neg_im + (routed.x * nk.y - routed.y * nk.x);
+            a.neg_re = acc_mul2(a.neg_re, routed.x, nk.x, routed.y, nk.y);
+            a.neg_im = acc_mul2(a.neg_im, routed.x, nk.y, -routed.y, nk.x);
 
             // 6. routed_padic[j] * neg_padic[c][j]
-            a.neg_padic_dot = a.neg_padic_dot + (routed_padic * npd);
+            a.neg_padic_dot = acc_mul(a.neg_padic_dot, routed_padic, npd);
 
             // 7. Re(conj(keys[c][j]) * gpcc_state[j])
-            a.gpcc = a.gpcc + (k.x * gpcc.x + k.y * gpcc.y);
+            a.gpcc = acc_mul2(a.gpcc, k.x, gpcc.x, k.y, gpcc.y);
         }
     }
 
@@ -179,20 +132,22 @@ fn score_candidates(
         let s = red[slot];
         let o = c * 7u;
 
-        out[o + 0u] = sqrt(s.dm_re * s.dm_re + s.dm_im * s.dm_im);
-        out[o + 1u] = s.padic_dot;
-        out[o + 2u] = sqrt(s.raw_re * s.raw_re + s.raw_im * s.raw_im);
+        out[o + 0u] = acc_abs(s.dm_re, s.dm_im);
+        out[o + 1u] = acc_value(s.padic_dot);
+        out[o + 2u] = acc_abs(s.raw_re, s.raw_im);
 
         var bridge = 0.0;
-        if (s.bridge_pn > 1.0e-30 && s.bridge_qn > 1.0e-30) {
-            let mag = sqrt(s.bridge_re * s.bridge_re + s.bridge_im * s.bridge_im);
-            bridge = mag / sqrt(s.bridge_pn * s.bridge_qn);
+        let pn = acc_value(s.bridge_pn);
+        let qn = acc_value(s.bridge_qn);
+        if (pn > 1.0e-30 && qn > 1.0e-30) {
+            let mag = acc_abs(s.bridge_re, s.bridge_im);
+            bridge = mag / sqrt(pn * qn);
             bridge = clamp(bridge, 0.0, 1.0);
         }
         out[o + 3u] = bridge;
 
-        out[o + 4u] = sqrt(s.neg_re * s.neg_re + s.neg_im * s.neg_im);
-        out[o + 5u] = s.neg_padic_dot;
-        out[o + 6u] = max(0.0, s.gpcc);
+        out[o + 4u] = acc_abs(s.neg_re, s.neg_im);
+        out[o + 5u] = acc_value(s.neg_padic_dot);
+        out[o + 6u] = max(0.0, acc_value(s.gpcc));
     }
 }

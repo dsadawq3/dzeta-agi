@@ -24,6 +24,7 @@ pub mod similarity;
 
 use std::collections::HashMap;
 
+use crate::cx::Cx;
 use crate::primes::generate_first_primes;
 use crate::rng::{entropy_seed, Mt19937_64};
 use crate::threads::{default_parallel_min_dimensions, default_thread_count};
@@ -33,6 +34,19 @@ use crate::zeros::{zeta_zero, zeta_zero_count};
 pub use oscillator::{
     ContextPrototype, TokenLink, TokenOscillator, TokenSummary,
 };
+
+/// Corpus geometry snapshot: depends only on the learned vectors, so it can be
+/// reused across `forward()` calls until the field changes.
+#[derive(Clone)]
+pub(crate) struct GeometryCache {
+    pub(crate) revision: u64,
+    pub(crate) dimension_interference: f64,
+    pub(crate) dim: usize,
+    pub(crate) center: Vec<Cx>,
+    pub(crate) padic_center: Vec<f64>,
+    pub(crate) basis: Vec<Vec<Cx>>,
+    pub(crate) padic_basis: Vec<Vec<f64>>,
+}
 
 /// Conditional-contrast defaults (reference `default_contrast_*`).
 pub const DEFAULT_CONTRAST_BETA: f64 = 1.25;
@@ -88,6 +102,7 @@ pub struct Field {
     pub(crate) gpu_requested: bool,
     #[cfg(feature = "gpu")]
     pub(crate) gpu: Option<gpu::GpuState>,
+    pub(crate) geometry_cache: Option<GeometryCache>,
 
     /// Width of `long double` payloads on disk: 16 for GCC/MinGW builds
     /// (x87 80-bit extended + padding), 8 for MSVC builds. Detected on load,
@@ -139,6 +154,7 @@ impl Field {
             gpu_requested: std::env::var_os("DZETA_GPU").is_some(),
             #[cfg(feature = "gpu")]
             gpu: None,
+            geometry_cache: None,
             model_real_width: 16,
         };
         field.initialize_spectral_basis();
@@ -221,6 +237,7 @@ impl Field {
 
     pub fn clear(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+        self.geometry_cache = None;
         self.oscs.clear();
         self.token_index.clear();
         self.total_observations = 0;

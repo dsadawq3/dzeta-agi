@@ -79,6 +79,22 @@
 use std::fmt;
 
 const SCORER_WGSL: &str = include_str!("scorer.wgsl");
+const SCORER_ACC_PLAIN: &str = include_str!("scorer_acc_plain.wgsl");
+const SCORER_ACC_PRECISE: &str = include_str!("scorer_acc_precise.wgsl");
+
+/// The scorer body with one of the two accumulator blocks substituted.
+///
+/// `scorer.wgsl` carries the loop, the layout and the reduction tree exactly
+/// once; the accumulator block is the only thing that differs between the plain
+/// and the compensated pipeline, so the two variants cannot drift apart.
+fn scorer_source(precise: bool) -> String {
+    let acc = if precise {
+        SCORER_ACC_PRECISE
+    } else {
+        SCORER_ACC_PLAIN
+    };
+    SCORER_WGSL.replace("//@@ACC@@", acc)
+}
 
 /// Threads per workgroup. One workgroup scores one candidate.
 pub const WORKGROUP_SIZE: u32 = 256;
@@ -103,6 +119,10 @@ pub const CANDIDATES_PER_WORKGROUP: u32 = 4;
 
 /// Workgroup memory the reduction needs: 13 `f32` per thread.
 const REDUCTION_BYTES: u32 = 13 * 4 * WORKGROUP_SIZE;
+
+/// Workgroup memory the compensated reduction needs: 13 `(s, c)` pairs per
+/// thread, so twice the plain footprint (26624 B at 256 threads).
+const PRECISE_REDUCTION_BYTES: u32 = 13 * 8 * WORKGROUP_SIZE;
 
 /// Norm floor below which `bridge_sim` is reported as zero (same constant the
 /// CPU scorer uses). Baked into the shader; exposed so callers can tell an exact
@@ -309,6 +329,11 @@ pub struct GpuScorer {
     out_scratch: Vec<f32>,
     chunks: Vec<Chunk>,
     pipeline: wgpu::ComputePipeline,
+    /// Compensated variant of the same kernel; `None` when the adapter's
+    /// workgroup storage cannot hold the wider reduction.
+    precise_pipeline: Option<wgpu::ComputePipeline>,
+    /// Whether `run` dispatches the compensated pipeline.
+    want_precise: bool,
 }
 
 impl GpuScorer {
@@ -392,9 +417,10 @@ impl GpuScorer {
 
         // Pipeline. A broken shader comes back as an error instead of a panic.
         let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let plain_source = scorer_source(false);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("dzeta-gpu scorer"),
-            source: wgpu::ShaderSource::Wgsl(SCORER_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(plain_source.as_str().into()),
         });
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("dzeta-gpu bgl"),
@@ -419,6 +445,29 @@ impl GpuScorer {
             compilation_options: Default::default(),
             cache: None,
         });
+        // The compensated variant is the same kernel body with the other
+        // accumulator block. It is only built when the adapter can hold the
+        // wider workgroup reduction; otherwise `set_precise(true)` reports an
+        // error from `run` instead of silently scoring in f32.
+        let precise_pipeline = if limits.max_compute_workgroup_storage_size
+            >= PRECISE_REDUCTION_BYTES
+        {
+            let precise_source = scorer_source(true);
+            let precise_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("dzeta-gpu scorer precise"),
+                source: wgpu::ShaderSource::Wgsl(precise_source.as_str().into()),
+            });
+            Some(device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("dzeta-gpu score precise"),
+                layout: Some(&pipeline_layout),
+                module: &precise_module,
+                entry_point: Some("score_candidates"),
+                compilation_options: Default::default(),
+                cache: None,
+            }))
+        } else {
+            None
+        };
         if let Some(err) = pollster::block_on(error_scope.pop()) {
             return Err(GpuError::Device {
                 stage: "pipeline creation",
@@ -534,6 +583,8 @@ impl GpuScorer {
             out_scratch: vec![0.0; count * OUT_STRIDE],
             chunks,
             pipeline,
+            precise_pipeline,
+            want_precise: false,
         })
     }
 
@@ -597,12 +648,13 @@ impl GpuScorer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("dzeta-gpu run"),
             });
+        let pipeline = self.active_pipeline()?;
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("dzeta-gpu score"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(pipeline);
             for chunk in &self.chunks {
                 pass.set_bind_group(0, &chunk.bind_group, &[]);
                 pass.dispatch_workgroups(chunk.grid, 1, 1);
@@ -681,6 +733,48 @@ impl GpuScorer {
             dots.gpcc_sim.push(raw[o + 6]);
         }
         Ok(dots)
+    }
+
+    /// Switches the scalar accumulators to compensated (Neumaier) summation.
+    ///
+    /// The flag selects a pipeline; the batch, the buffers and the bind groups
+    /// are shared, so it can be toggled between runs and costs nothing to set.
+    /// Both pipelines are built in [`GpuScorer::new`].
+    ///
+    /// In this mode every product keeps its exact residual (Dekker `two_prod`,
+    /// mask split - WGSL `fma` is not fused on the Polaris driver) and every
+    /// accumulator carries a `(sum, comp)` pair through the 64-lane reduction,
+    /// so the seven scalars track the `f64` reference to ~1e-7 relative instead
+    /// of ~6e-6. It is the mode to run when the argmax must not drift from the
+    /// CPU path.
+    ///
+    /// On an adapter whose workgroup storage cannot hold the wider reduction
+    /// (26624 B instead of 13312 B) the compensated pipeline is not built; the
+    /// flag then stays off, [`GpuScorer::precise`] reports `false`, and
+    /// [`GpuScorer::run`] returns [`GpuError::Unsupported`] rather than scoring
+    /// in f32 while claiming to be precise.
+    pub fn set_precise(&mut self, precise: bool) {
+        self.want_precise = precise;
+    }
+
+    /// Whether [`GpuScorer::run`] currently dispatches the compensated kernel.
+    pub fn precise(&self) -> bool {
+        self.want_precise && self.precise_pipeline.is_some()
+    }
+
+    /// The pipeline `run` must dispatch for the current mode.
+    fn active_pipeline(&self) -> Result<&wgpu::ComputePipeline, GpuError> {
+        if !self.want_precise {
+            return Ok(&self.pipeline);
+        }
+        self.precise_pipeline
+            .as_ref()
+            .ok_or_else(|| GpuError::Unsupported {
+                detail: format!(
+                    "compensated mode needs {PRECISE_REDUCTION_BYTES} B of workgroup storage, \
+                     this adapter offers less than that"
+                ),
+            })
     }
 
     /// One-line description of the adapter actually in use.

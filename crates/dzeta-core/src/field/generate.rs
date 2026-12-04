@@ -974,21 +974,15 @@ impl super::Field {
 
                 lap = profile.lap("seed", lap);
 // ---- phase 2: corpus geometry ----------------------------------
-        let mut attractor_center: Vec<Cx> = Vec::new();
-        let mut attractor_padic_center: Vec<f64> = Vec::new();
-        let mut attractor_basis: Vec<Vec<Cx>> = Vec::new();
-        let mut attractor_padic_basis: Vec<Vec<f64>> = Vec::new();
-        // The corpus centre is always built: the conditional-contrast drive
-        // needs each candidate's centre fit regardless of interference.
-        self.build_attractor_center(&mut attractor_center, &mut attractor_padic_center);
-        if has_interference {
-            self.build_attractor_subspace(
-                &attractor_center,
-                &attractor_padic_center,
-                &mut attractor_basis,
-                &mut attractor_padic_basis,
-            );
-        }
+        // The corpus geometry depends only on the learned vectors, so it is
+        // cached until `learn()`/`load_model()` bumps the revision. This is
+        // what makes a batch of prompts (one model, many `forward` calls)
+        // pay for it once instead of once per prompt.
+        let geometry = self.geometry_snapshot(di);
+        let attractor_center: Vec<Cx> = geometry.center;
+        let attractor_padic_center: Vec<f64> = geometry.padic_center;
+        let attractor_basis: Vec<Vec<Cx>> = geometry.basis;
+        let attractor_padic_basis: Vec<Vec<f64>> = geometry.padic_basis;
 
         let mut prompt_delta: Vec<Cx> = prompt_trace.clone();
         let mut prompt_padic_delta: Vec<f64> = prompt_padic_trace.clone();
@@ -1459,7 +1453,11 @@ impl super::Field {
             lap = profile.lap("step_emit", lap);
             // ---- reseed on the grown text -----------------------------
             let prefix = format!("{} {}", text, out);
-            self.seed_weyl_transform_into(&prefix, &mut fp, &mut current_padic, true, true);
+            let reseeded_on_gpu =
+                self.try_gpu_reseed(&prefix, di, &mut fp, &mut current_padic);
+            if !reseeded_on_gpu {
+                self.seed_weyl_transform_into(&prefix, &mut fp, &mut current_padic, true, true);
+            }
 
             // Quantum prompt anchoring: keep the state trapped in the prompt
             // semantic field.
@@ -1602,6 +1600,39 @@ impl super::Field {
 }
 
 /// One oscillator's condensation weight against the current state.
+impl super::Field {
+    /// Corpus centre and deflation subspace for the current field revision.
+    fn geometry_snapshot(&mut self, dimension_interference: f64) -> super::GeometryCache {
+        if let Some(cache) = &self.geometry_cache {
+            if cache.revision == self.revision
+                && cache.dim == self.dim
+                && cache.dimension_interference == dimension_interference
+            {
+                return cache.clone();
+            }
+        }
+        let mut center = Vec::new();
+        let mut padic_center = Vec::new();
+        self.build_attractor_center(&mut center, &mut padic_center);
+        let mut basis = Vec::new();
+        let mut padic_basis = Vec::new();
+        if dimension_interference > 0.0 {
+            self.build_attractor_subspace(&center, &padic_center, &mut basis, &mut padic_basis);
+        }
+        let cache = super::GeometryCache {
+            revision: self.revision,
+            dimension_interference,
+            dim: self.dim,
+            center,
+            padic_center,
+            basis,
+            padic_basis,
+        };
+        self.geometry_cache = Some(cache.clone());
+        cache
+    }
+}
+
 /// Same weights as [`gpcc_weight`], from precomputed similarities (GPU path).
 fn gpcc_weights_from_similarities(
     oscs: &[TokenOscillator],
