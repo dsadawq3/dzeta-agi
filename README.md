@@ -1,32 +1,47 @@
 # DZETA AGI — Rust core
 
 A CPU-first spectral oscillator field, ported from the C++20 reference
-(`token_field.h` and friends) to Rust with the same numerics, the same model
-files and the same generation behaviour.
+(`token_field.h` and friends) to Rust: same mathematics, same model files, same
+generated text — plus an optional Vulkan compute path for the AMD RX 580.
 
-The C++ tree stays untouched in the original repository; this workspace is a
-from-scratch reimplementation of the same algorithm with typed structures,
-`Result`-based I/O and Rayon instead of a hand-rolled thread pool.
-
-## What is inside
+The C++ tree stays untouched in its own repository; this workspace is a
+from-scratch reimplementation with typed structures, `Result`-based I/O, Rayon
+instead of a hand-rolled thread pool, and wgpu kernels for the parts that are
+memory-bound.
 
 ```
-crates/dzeta-core   the field: tokenizer, wave signatures, learning, generation,
-                    persistence, introspection
+crates/dzeta-core   tokenizer, wave signatures, learning, generation,
+                    persistence, introspection, optional GPU hooks
 crates/dzeta-cli    `dzeta` binary: train / generate / inspect / bench / parity-dump
+crates/dzeta-gpu    wgpu compute kernels (Vulkan/DX12)
 tools/parity        C++ dumper + diff harness (cross-language regression)
-tools/bench         C++ reference benchmark for the speed comparison
+tools/bench         C++ reference benchmark
+tools/gpu-*         GPU measurement harnesses behind the kernel shapes
+docs/               kernel and harness notes, porting contract
 ```
 
-No dependencies beyond `rayon`. `unsafe` appears only in the AVX2 kernels.
+No dependencies beyond `rayon` (and `wgpu` only when the `gpu` feature is on).
+`unsafe` appears only in the AVX2 kernels.
 
-## Build and run
+## Status
+
+| | |
+|---|---|
+| Rust port | 13k lines, 106 unit + 13 integration tests ported from the C++ suite |
+| C++ parity | `tools/parity/run_parity.sh` → PASS (40 lines, 1e-9) |
+| Real model | `dzeta_tinystories_v3`, 4305 oscillators, dim 2048 |
+| Greedy output | token-for-token identical to the C++ build |
+| Sampled output | identical at temperature 0.30 (MT19937-64 state round-trips) |
+| CPU speed | 61.3 ms/token (16 tok/s), 20 threads |
+| GPU speed | 13.4 ms/token (74 tok/s) on an RX 580, Vulkan |
+
+## Quick start
 
 ```bash
 cargo build --release
-cargo test                       # 106 unit + 13 integration tests
+cargo test
 
-# train from a corpus for 60 seconds
+# train for 60 seconds and save
 dzeta train --corpus corpus.txt --seconds 60 --save-model model.dzeta.bin
 
 # continue a prompt
@@ -35,90 +50,76 @@ dzeta generate --load-model model.dzeta.bin --prompt "the little robot" --tokens
 # model stats, top tokens, links, prompt outputs
 dzeta inspect --model model.dzeta.bin --top 20 --prompt "red apple"
 
-# milliseconds per token on a saved model
+# milliseconds per token
 dzeta bench --load-model model.dzeta.bin --tokens 32 --repeat 5
 ```
 
-`dzeta train --help` lists every flag; they mirror the C++ `dzeta_train_smoke`
-one-for-one.
-
-## Model compatibility
-
-* v2 (exact) and v3 (int16 max-abs quantized, `--save-compact`) are both read.
-* Floating-point scalars on disk are `long double` payloads. A GCC/MinGW build
-  writes 16 bytes each (x87 80-bit + padding), an MSVC build writes 8. The
-  reader detects the width from the header values, and saves in the detected
-  width (16 by default, `save_model_with_width` overrides).
-* The header a Rust save produces is byte-identical to the C++ one for the same
-  field, which the test suite checks against a real 335 MB model.
-* Models trained by the C++ build load and generate identical tokens.
-
-## Verification
-
-```
-cargo test                             106 unit + 13 integration, all green
-tools/parity/run_parity.sh             PASS: 40 lines, tolerance 1e-9
-```
-
-The parity harness trains the same fixed corpus in both implementations and
-compares pass counters, losses, token summaries, nearest-token links, three
-generations and the saved model size. Scores agree to ~3e-13 relative (ULP
-drift from `long double` wave accumulators in the reference), while the
-generated token sequences agree exactly.
-
-Beyond the harness:
-
-* greedy (temperature 0) generation on the 4305-oscillator TinyStories model is
-  token-for-token identical to the C++ build;
-* sampled generation at temperature 0.30 is identical too, because the MT19937-64
-  state is persisted and restored with the engine's own stream format;
-* `learn()` counters, per-token `strength` and `error_ema` match an MSVC build
-  to the last digits, with `mean_loss` within 2 ULP.
-
-## GPU acceleration (optional)
-
-Build with the `gpu` feature and set `DZETA_GPU=1`:
+GPU path:
 
 ```bash
 cargo build --release -p dzeta-cli --features gpu
 DZETA_GPU=1 dzeta bench --load-model model.dzeta.bin --tokens 32 --repeat 5
 ```
 
-The card computes the seven per-candidate dot products (and the GPCC scan and
-accumulation); the CPU keeps the scoring formula, the rollout, sampling, state
-updates and persistence. Requires Vulkan (`dx12` works too, ~20% slower);
-`DZETA_GPU_BACKEND=vulkan|dx12` forces a backend. Without the feature the
-crate has no wgpu dependency at all.
+Set `DZETA_PROFILE=1` for the per-phase millisecond breakdown of `forward()`.
+`DZETA_GPU_BACKEND=dx12|vulkan` picks the backend (Vulkan is ~20% faster here).
 
-Measured on an RX 580 (`dzeta_tinystories_v3`, dim 2048, 4305 oscillators,
-greedy, 20 threads):
+## Model compatibility
 
-| | ms/token | tokens/s |
-|---|---|---|
-| CPU | 61.3 | 16 |
-| CPU, earlier build before the GPU hooks | 54 | 18 |
-| **GPU (Vulkan)** | **13.4** | **74** |
+* v2 (exact) and v3 (int16 max-abs quantized, `--save-compact`) are both read.
+* Floating-point scalars on disk are `long double` payloads: 16 bytes from a
+  GCC/MinGW build (x87 80-bit + padding), 8 from MSVC. The reader detects the
+  width from the header and saves in the detected width (16 by default).
+* A Rust save produces a byte-identical header for the same field, checked in
+  the test suite against a real 335 MB model.
+* Models trained by the C++ build load and generate identical tokens.
 
-Generated text is identical to the CPU path on both greedy and temperature
-0.30 runs of 32 tokens, despite the f32 dots (max 5.7e-6 relative error,
-verified over the whole 4305 x 7 output matrix).
+## Verification
 
-Where the 13.4 ms goes per token on the GPU path: scoring + rollout +
-inhibition 5.6 ms (2.2 of it GPU), GPCC 1.8 ms (0.9 GPU), state reseed 1.5 ms,
-the rest is one-time geometry/statics amortised over the run. Every GPU call
-costs a fixed ~0.22 ms round trip (three calls per token), which sets the floor
-for the current split. Moving the rollout and inhibition dots to the card is
-the next step; a batched variant is capped around 1.3k tokens/s on this GPU by
-L2 re-reads (measured in `tools/gpu-batch`).
+```
+cargo test                              106 unit + 13 integration, all green
+cargo test -p dzeta-gpu                 15 kernel tests, full-array vs f64
+tools/parity/run_parity.sh              PASS: 40 lines, tolerance 1e-9
+```
 
-## Determinism and threading
+The parity harness trains the same fixed corpus in both implementations and
+compares pass counters, losses, token summaries, nearest-token links, three
+generations and the saved model size. Scores agree to ~3e-13 relative (ULP drift
+from the reference's `long double` wave accumulators); the generated token
+sequences agree exactly.
 
-Every parallel section partitions a read-only input and writes disjoint output,
-so a result never depends on the worker count: 1 thread and 20 threads produce
-bit-identical fields and outputs. `Field::set_thread_count(1)` forces the
-serial paths; any value above 1 enables Rayon's pool. The reference caps the
-pool at exactly that many workers — this port lets Rayon size it, which is the
-one intentional divergence (results are unaffected).
+Beyond the harness, greedy generation on the 4305-oscillator TinyStories model is
+token-for-token identical to C++, sampled generation matches at temperature
+0.30, and `learn()` counters, per-token `strength` and `error_ema` match an
+MSVC build to the last digits (`mean_loss` within 2 ULP).
+
+## Performance notes
+
+Per token the scorer must compare the running state against every candidate:
+4305 candidates x (4 complex + 2 real vectors) = 352 MB of reads at dim 2048.
+At the card's measured 190-204 GB/s that is a 1.76 ms floor for a single stream
+(570 tokens/s), and the current 13.4 ms is that floor plus the CPU glue
+(rollout, inhibition, state reseed, formula).
+
+Measured alternatives, all in `docs/`:
+
+* int8 prefilter on keys (0.295 ms) + exact f32 re-rank of the top-64
+  (0.028 ms) — 99.2% of the f64 top-64 retained, 100% after re-rank;
+* int8 full pass: 0.574 ms (1743 tokens/s), but i32 is quarter rate on Polaris
+  and batching makes it worse (S=8 collapses to 520 tokens/s);
+* batching the f32 kernel: S=8 is the ceiling, ~1.3k tokens/s for the dot stage.
+
+Roadmap: GPU-resident step (prefilter + formula + rollout + inhibition +
+reseed in one command buffer), then a batched forward for throughput.
+
+## Docs
+
+* [`docs/gpu-core.md`](docs/gpu-core.md) — the production scorer/GPCC kernels
+* [`docs/gpu-probe.md`](docs/gpu-probe.md) — bandwidth and shape measurements
+* [`docs/gpu-batch.md`](docs/gpu-batch.md) — batching study and its ceiling
+* [`docs/gpu-quant.md`](docs/gpu-quant.md) — int8 and ranking fidelity
+* [`docs/parity.md`](docs/parity.md) — cross-language harness
+* [`PORTING.md`](PORTING.md) — the porting contract used while writing this
 
 ## License
 

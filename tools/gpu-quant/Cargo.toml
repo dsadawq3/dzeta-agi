@@ -1,0 +1,19 @@
+[package]
+name = "gpu-quant"
+version = "0.1.0"
+edition = "2021"
+
+# Own workspace root on purpose: measurement tool, wgpu/naga must never enter the
+# main dzeta-agi-rs dependency graph.
+[workspace]
+
+[dependencies]
+wgpu = "30"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
